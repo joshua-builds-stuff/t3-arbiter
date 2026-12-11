@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ARBITER_VIRTUAL_INSTANCE_ID,
+  AuthDiagnosticsReadScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
   AuthSettingsWriteScope,
@@ -27,12 +28,14 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -152,11 +155,22 @@ const snapshot = Schema.decodeSync(ServerProvider)({
   status: "ready",
   auth: { status: "authenticated" },
   checkedAt: DateTime.formatIso(now),
-  models: [],
+  models: [{ slug: sonnet.model, name: "Claude Sonnet", isCustom: false, capabilities: null }],
   slashCommands: [],
   skills: [],
 });
-const testSettings = ServerSettingsService.layerTest();
+const testSettings = ServerSettingsService.layerTest({
+  providerInstances: {
+    [ProviderInstanceId.make("cursor")]: {
+      driver: ProviderDriverKind.make("cursor"),
+      enabled: true,
+    },
+    [ProviderInstanceId.make("antigravity")]: {
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+    },
+  },
+});
 const testLayers = Layer.mergeAll(
   NodeServices.layer,
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-routing-integration-" }).pipe(
@@ -167,7 +181,6 @@ const testLayers = Layer.mergeAll(
     Layer.provide(NodeCrypto.layerDigest),
   ),
   testSettings,
-  Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([snapshot]) }),
 );
 
 const harness = Effect.fnUntraced(function* (
@@ -179,8 +192,15 @@ const harness = Effect.fnUntraced(function* (
       latencyMs: 0,
       model: request.model,
     }),
+  snapshots: readonly ServerProvider[] = [snapshot],
+  leaderboardFetcher?: typeof fetch,
 ) {
-  const base = yield* Layer.build(testLayers);
+  const base = yield* Layer.build(
+    Layer.merge(
+      testLayers,
+      Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(snapshots) }),
+    ),
+  );
   const eventSink = Context.get(base, EventSinkV2);
   const config = Context.get(base, ServerConfig);
   const path = Context.get(base, Path.Path);
@@ -190,7 +210,7 @@ const harness = Effect.fnUntraced(function* (
     RoutingStore.layerForFile(filename),
     layerFromPath(path.join(config.stateDir, "routing.yaml"), { watch: false }),
   );
-  const routingLayer = RoutingService.layerWithClassifier(classifier).pipe(
+  const routingLayer = RoutingService.layerWithClassifier(classifier, leaderboardFetcher).pipe(
     Layer.provideMerge(persistence),
     Layer.provideMerge(Layer.succeedContext(base)),
   );
@@ -237,10 +257,14 @@ const harness = Effect.fnUntraced(function* (
   const startReactor = (
     services: Context.Context<Layer.Success<typeof routingLayer>>,
     store = Context.get(services, RoutingStore),
+    dispatch?: ThreadManagement.ThreadManagementService["Service"]["dispatch"],
   ) =>
     Layer.build(
       TelemetryReactorLayer.pipe(
         Layer.provide(Layer.succeedContext(Context.add(services, RoutingStore, store))),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)(dispatch ? { dispatch } : {}),
+        ),
       ),
     );
 
@@ -603,6 +627,214 @@ describe("routing integration", () => {
       }),
   );
 
+  it.live(
+    "falls back across providers only for safe Arbiter turns and stops at the hop limit",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness(undefined, [
+          snapshot,
+          { ...snapshot, instanceId: codex, driver: ProviderDriverKind.make("codex") },
+          {
+            ...snapshot,
+            instanceId: ProviderInstanceId.make("antigravity"),
+            driver: ProviderDriverKind.make("antigravity"),
+          },
+          {
+            ...snapshot,
+            instanceId: ProviderInstanceId.make("cursor"),
+            driver: ProviderDriverKind.make("cursor"),
+          },
+        ]);
+        const services = yield* Layer.build(h.routingLayer);
+        const routing = Context.get(services, RoutingService);
+        const store = Context.get(services, RoutingStore);
+        const sent: Array<Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>> = [];
+        const dispatch: ThreadManagement.ThreadManagementService["Service"]["dispatch"] = (
+          command,
+        ) =>
+          Effect.gen(function* () {
+            if (command.type !== "message.dispatch" || command.modelSelection === undefined) {
+              throw new Error("Expected a concrete refusal fallback dispatch.");
+            }
+            sent.push(command);
+            const child = run(command.commandId, {
+              ordinal: sent.length + 1,
+              userMessageId: command.messageId,
+              providerInstanceId: command.modelSelection.instanceId,
+              modelSelection: command.modelSelection,
+            });
+            const committed = yield* h.eventSink
+              .commitCommand({
+                commandId: command.commandId,
+                commandType: command.type,
+                threadId,
+                acceptedAt: now,
+                effects: [],
+                events: [
+                  h.runEvent("run.created", child),
+                  {
+                    ...h.eventBase(),
+                    type: "message.updated",
+                    runId: child.id,
+                    payload: {
+                      id: command.messageId,
+                      threadId,
+                      runId: child.id,
+                      nodeId: child.rootNodeId,
+                      role: "user",
+                      text: command.text,
+                      attachments: [],
+                      streaming: false,
+                      createdBy: command.createdBy,
+                      creationSource: command.creationSource,
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  },
+                ],
+              })
+              .pipe(Effect.orDie);
+            return {
+              sequence: committed.receipt.resultSequence,
+              storedEvents: committed.storedEvents,
+            };
+          });
+        const item = (attempt: OrchestrationV2Run, id: string, ordinal: number) => ({
+          id: TurnItemId.make(`${attempt.id}:${id}`),
+          threadId,
+          runId: attempt.id,
+          nodeId: attempt.rootNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: doneAt,
+          updatedAt: doneAt,
+        });
+        const turnItem = (payload: OrchestrationV2TurnItem): OrchestrationV2DomainEvent => ({
+          ...h.eventBase(),
+          ...(payload.runId === null ? {} : { runId: payload.runId }),
+          type: "turn-item.updated",
+          payload,
+        });
+        const refusalText =
+          "Fable 5.2's safeguards stopped the response above · continuing once with that noted";
+        const refusal = (attempt: OrchestrationV2Run) =>
+          turnItem({
+            ...item(attempt, "refusal", 3),
+            type: "system_notice",
+            message: refusalText,
+          });
+        const prompt = (attempt: OrchestrationV2Run) =>
+          turnItem({
+            ...item(attempt, "prompt", 1),
+            type: "user_message",
+            messageId: attempt.userMessageId,
+            createdBy: "user",
+            creationSource: "web",
+            text: "Write the release notes",
+            attachments: [],
+            inputIntent: "turn_start",
+          });
+        const commandItem = (attempt: OrchestrationV2Run, id: string) =>
+          turnItem({
+            ...item(attempt, id, 2),
+            type: "command_execution",
+            input: "prepare workspace",
+          });
+        const complete = (attempt: OrchestrationV2Run) =>
+          h.runEvent("run.updated", { ...attempt, status: "completed", completedAt: doneAt });
+        const finish = (attempt: OrchestrationV2Run) =>
+          h
+            .write(null, refusal(attempt), complete(attempt))
+            .pipe(Effect.andThen(h.waitForLedger(routing)));
+
+        yield* routing.updateBehavior({ alwaysMaximizeAgents: true });
+        const first = run("refused");
+        const duplicate = complete(first);
+
+        // Restart after the prompt and refusal have moved behind the durable cursor.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* h.startReactor(services, store, dispatch);
+            yield* route(routing, "refused", "ui");
+            yield* h.write("refused", h.threadCreated(), h.runEvent("run.created", first));
+            yield* h.write(
+              null,
+              prompt(first),
+              commandItem(first, "workspace-preparation"),
+              refusal(first),
+            );
+            yield* h.waitForLedger(routing);
+          }),
+        );
+        yield* h.startReactor(services, store, dispatch);
+        yield* h.write(null, complete(first), duplicate);
+        yield* h.waitForLedger(routing);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({
+          commandId: `arbiter-refusal-fallback:${first.id}`,
+          threadId,
+          modelSelection: { instanceId: "cursor", model: "grok-4.7" },
+          text: expect.stringContaining("Write the release notes\n\n[Arbiter Parallelism Mode]"),
+        });
+        const firstFallback = sent[0]!;
+        expect(yield* store.getDecision(firstFallback.commandId)).toMatchObject({
+          fallbackFrom: first.id,
+          excludedProvidersJson: '["claudeAgent"]',
+        });
+        const firstRetry = run(firstFallback.commandId, {
+          ordinal: 2,
+          userMessageId: firstFallback.messageId,
+          providerInstanceId: ProviderInstanceId.make("cursor"),
+          modelSelection: firstFallback.modelSelection ?? sonnet,
+        });
+        yield* h.waitForLedger(routing);
+        expect(yield* store.getRoutingEventByRunId(firstRetry.id)).toMatchObject({
+          status: "dispatched",
+        });
+        const projections = Context.get(services, ProjectionStore.ProjectionStoreV2);
+        expect(yield* projections.getRunMessage(threadId, firstRetry.id)).toMatchObject({
+          text: firstFallback.text,
+        });
+        yield* finish(firstRetry);
+        expect(sent).toHaveLength(2);
+        const secondFallback = sent[1]!;
+        expect(secondFallback.text).toBe(firstFallback.text);
+        expect(secondFallback.modelSelection).toMatchObject({ instanceId: codex });
+        expect(yield* store.getDecision(secondFallback.commandId)).toMatchObject({
+          fallbackFrom: firstRetry.id,
+          excludedProvidersJson: '["claudeAgent","cursor"]',
+        });
+        yield* finish(
+          run(secondFallback.commandId, {
+            ordinal: 3,
+            userMessageId: secondFallback.messageId,
+            providerInstanceId: codex,
+            modelSelection: secondFallback.modelSelection ?? sonnet,
+          }),
+        );
+        expect(sent).toHaveLength(2);
+
+        const mutated = run("mutating", { ordinal: 4 });
+        yield* route(routing, "mutating", "ui");
+        yield* h.write("mutating", h.runEvent("run.created", mutated));
+        yield* h.write(null, prompt(mutated), commandItem(mutated, "tool-command"));
+        yield* finish(mutated);
+        expect(sent).toHaveLength(2);
+
+        const concrete = run("concrete", { ordinal: 5 });
+        yield* h.write("concrete", h.runEvent("run.created", concrete));
+        yield* h.write(null, prompt(concrete));
+        yield* finish(concrete);
+        expect(sent).toHaveLength(2);
+      }),
+  );
+
   it.live("records a normalized usage limit and cools down the provider for the next route", () =>
     Effect.gen(function* () {
       const h = yield* harness();
@@ -710,11 +942,35 @@ describe("routing integration", () => {
 
 class RoutingTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.routing) {}
 
+const flight = `4e:${JSON.stringify([
+  "$",
+  "$L50",
+  null,
+  {
+    initialModels: [
+      {
+        release: { slug: sonnet.model },
+        name: "Claude Sonnet",
+        modelCreatorName: "Anthropic",
+        intelligenceIndex: 50,
+        scores: { "frontiercode-2-0": 0.6 },
+        price1mInputTokens: 2,
+        price1mOutputTokens: 10,
+      },
+    ],
+  },
+])}
+`;
+
 it.live(
   "enforces routing HTTP authentication, settings write scope, and deleted-thread visibility",
   () =>
     Effect.gen(function* () {
-      const h = yield* harness();
+      let fetchCalls = 0;
+      const h = yield* harness(undefined, [snapshot], async () => {
+        fetchCalls++;
+        return new Response(`<script>self.__next_f.push([1,${JSON.stringify(flight)}])</script>`);
+      });
       const services = yield* Layer.build(h.routingLayer);
       yield* h.startReactor(services);
       const routes = HttpApiBuilder.layer(RoutingTestApi).pipe(
@@ -732,7 +988,7 @@ it.live(
                 method: "bearer-access-token",
                 scopes:
                   authorization === "Bearer writer"
-                    ? [AuthSettingsWriteScope]
+                    ? [AuthSettingsWriteScope, AuthDiagnosticsReadScope]
                     : [AuthOrchestrationReadScope],
               });
             },
@@ -744,12 +1000,16 @@ it.live(
       );
       const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
       yield* Effect.addFinalizer(() => Effect.promise(dispose));
-      const request = (pathname: string, method: "GET" | "POST", token?: string) =>
+      const request = (pathname: string, method: "GET" | "POST", token?: string, body?: string) =>
         Effect.promise(() =>
           handler(
             new Request(`http://localhost${pathname}`, {
               method,
-              ...(token === undefined ? {} : { headers: { authorization: `Bearer ${token}` } }),
+              headers: {
+                ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+                ...(body === undefined ? {} : { "content-type": "application/json" }),
+              },
+              ...(body === undefined ? {} : { body }),
             }),
           ),
         );
@@ -758,6 +1018,53 @@ it.live(
       const accepted = yield* request("/api/routing/reload", "POST", "writer");
       expect(accepted.status).toBe(200);
       expect(yield* Effect.promise(() => accepted.json())).toMatchObject({ ok: true });
+
+      for (const pathname of ["/api/routing/behavior", "/api/routing/autoconfigure"]) {
+        expect((yield* request(pathname, "POST", undefined, "{}")).status).toBe(401);
+        expect((yield* request(pathname, "POST", "reader", "{}")).status).toBe(403);
+      }
+      expect(fetchCalls).toBe(0);
+      const before = yield* request("/api/routing/config", "GET", "writer");
+      expect(before.status).toBe(200);
+      expect(yield* Effect.promise(() => before.json())).toMatchObject({
+        behavior: { fallbackOnRefusal: true, maxRefusalFallbacks: 2, alwaysMaximizeAgents: false },
+      });
+      const updated = yield* request(
+        "/api/routing/behavior",
+        "POST",
+        "writer",
+        '{"maxRefusalFallbacks":9,"fallbackOnRefusal":false,"alwaysMaximizeAgents":true}',
+      );
+      expect(updated.status).toBe(200);
+      const behavior = {
+        fallbackOnRefusal: false,
+        maxRefusalFallbacks: 3,
+        alwaysMaximizeAgents: true,
+      };
+      expect(yield* Effect.promise(() => updated.json())).toMatchObject({
+        ok: true,
+        behavior,
+        rawYaml: expect.stringContaining("# Stage 1 (heuristic) runs first"),
+      });
+      const fs = Context.get(services, FileSystem.FileSystem);
+      const routing = Context.get(services, RoutingService);
+      const updatedConfig = yield* routing.getConfigSnapshot();
+      const configured = yield* request(
+        "/api/routing/autoconfigure",
+        "POST",
+        "writer",
+        '{"prompt":"Anthropic"}',
+      );
+      expect(configured.status).toBe(200);
+      expect(yield* Effect.promise(() => configured.json())).toMatchObject({
+        ok: true,
+        matchedModelsCount: 1,
+        providersUsed: ["claudeAgent"],
+        error: null,
+      });
+      expect(fetchCalls).toBe(1);
+      expect(yield* fs.readFileString(`${updatedConfig.filePath}.bak`)).toBe(updatedConfig.rawYaml);
+      expect(yield* routing.getConfigSnapshot()).toMatchObject({ behavior });
 
       const threadRoute = `/api/routing/threads/${threadId}`;
       expect((yield* request(threadRoute, "GET", "reader")).status).toBe(404);

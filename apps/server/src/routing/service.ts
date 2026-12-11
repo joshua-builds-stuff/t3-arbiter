@@ -7,30 +7,47 @@ import {
   isProviderAvailable,
   type ProjectId,
   type RoutingAliasesResponse,
+  type RoutingAutoconfigureRequest,
+  type RoutingAutoconfigureResponse,
+  type RoutingBehaviorUpdateRequest,
+  type RoutingBehaviorUpdateResponse,
   type RoutingConfigResponse,
   type RoutingOverviewResponse,
   type RoutingReloadResponse,
   type RoutingWindow,
   type ThreadRoutingResponse,
 } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import { stringify } from "yaml";
 
 import { ServerConfig } from "../config.ts";
 import type { EventSinkV2Shape } from "../orchestration-v2/EventSink.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { fetchArtificialAnalysisLeaderboard, generateRoutingConfig } from "./autoconfig.ts";
 import { makeClaudeClassifier, type Stage2Classifier } from "./claudeClassifier.ts";
-import { redactRoutingYaml } from "./config.ts";
+import { parseRoutingConfigYaml, redactRoutingYaml, updateRoutingBehaviorYaml } from "./config.ts";
 import { CooldownStore } from "./cooldown.ts";
-import { listRoutingAliases, makeProviderAvailabilityChecker, resolveRoute } from "./engine.ts";
+import { applyRoutingPromptDirectives } from "./directives.ts";
+import {
+  listRoutingAliases,
+  makeProviderAvailabilityChecker,
+  resolveCrossProviderFallback,
+  resolveRoute,
+} from "./engine.ts";
 import type { RoutingAttachmentHint } from "./heuristics.ts";
+import { RoutingConfigError, toRoutingBehaviorConfig } from "./schema.ts";
 import { RoutingStore, type RoutingDecision } from "./store.ts";
 import { RoutingConfigStore } from "./watcher.ts";
 
@@ -43,9 +60,18 @@ interface CommandRoutingInput {
   readonly attachments?: ReadonlyArray<RoutingAttachmentHint> | undefined;
 }
 
+interface FallbackRoutingInput {
+  readonly requestedAlias: string;
+  readonly axes: RoutingAxes;
+  readonly excludedProviders: ReadonlyArray<string>;
+  readonly fallbackFrom: string;
+  readonly projectId: ProjectId;
+}
+
 const windowHours = { "24h": 24, "72h": 72, "7d": 168 } satisfies Record<RoutingWindow, number>;
 
 const routingAxesJson = Schema.fromJsonString(RoutingAxes);
+const encodeProviderIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeRoutingAxes = Schema.encodeEffect(routingAxesJson);
 export const decodeRoutingAxes = Schema.decodeEffect(routingAxesJson);
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
@@ -58,8 +84,14 @@ export const selectionFromDecision = (decision: RoutingDecision) => ({
   decision,
 });
 
-const make = Effect.fn("RoutingService.make")(function* (classifier?: Stage2Classifier) {
+const make = Effect.fn("RoutingService.make")(function* (
+  classifier?: Stage2Classifier,
+  leaderboardFetcher?: typeof fetch,
+) {
   const config = yield* RoutingConfigStore;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const configWriteLock = yield* Semaphore.make(1);
   const store = yield* RoutingStore;
   const cooldowns = yield* CooldownStore;
   const providers = yield* ProviderRegistry;
@@ -165,41 +197,80 @@ const make = Effect.fn("RoutingService.make")(function* (classifier?: Stage2Clas
     return selectionFromDecision(decision);
   });
 
-  const inFlight = new Map<
-    string,
-    Deferred.Deferred<
-      Effect.Success<ReturnType<typeof decide>>,
-      Effect.Error<ReturnType<typeof decide>>
-    >
-  >();
-
-  const resolveForCommand = Effect.fn("RoutingService.resolveForCommand")(function* (
+  const decideFallback = Effect.fn("RoutingService.decideFallback")(function* (
     commandId: string,
-    input: CommandRoutingInput,
+    input: FallbackRoutingInput,
   ) {
-    return yield* Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        const existing = inFlight.get(commandId);
-        if (existing !== undefined) return yield* restore(Deferred.await(existing));
+    const selectFallback = (decision: RoutingDecision) =>
+      decision.fallbackFrom === input.fallbackFrom &&
+      !input.excludedProviders.includes(decision.resolvedProvider)
+        ? selectionFromDecision(decision)
+        : null;
 
-        const pending = Deferred.makeUnsafe<
-          Effect.Success<ReturnType<typeof decide>>,
-          Effect.Error<ReturnType<typeof decide>>
-        >();
-        inFlight.set(commandId, pending);
-        // All callers can disconnect while the service-scoped worker finishes persisting the decision.
-        yield* restore(decide(commandId, input)).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => inFlight.delete(commandId)).pipe(
-              Effect.andThen(Deferred.done(pending, exit)),
-            ),
-          ),
-          Effect.forkIn(scope),
-        );
-        return yield* restore(Deferred.await(pending));
-      }),
-    );
+    const stored = yield* store.getDecision(commandId);
+    if (stored !== null) return selectFallback(stored);
+
+    const { config: active, configEpoch } = yield* config.current;
+    const now = yield* Clock.currentTimeMillis;
+    const checkAvailability = makeProviderAvailabilityChecker({
+      providers: yield* providers.getProviders,
+      settings: yield* settings.getSettings,
+      projectId: input.projectId,
+    });
+    const fallback = yield* resolveCrossProviderFallback({
+      ...input,
+      config: active,
+      now,
+      availability: (candidate, at) =>
+        checkAvailability(candidate, at) ??
+        (cooldowns.isCoolingDown(candidate.provider, at, candidate.model) ? "rate-limited" : null),
+    });
+    if (fallback === null) return null;
+    const decision = yield* store.getOrInsertDecision({
+      ...fallback.decision,
+      commandId,
+      axesJson: yield* encodeRoutingAxes(input.axes),
+      classifierModel: null,
+      classifierLatencyMs: null,
+      configEpoch,
+      ts: now,
+      excludedProvidersJson: yield* encodeProviderIds(input.excludedProviders),
+      fallbackFrom: input.fallbackFrom,
+    });
+    return selectFallback(decision);
   });
+
+  function singleFlight<A, E, Input>(
+    resolve: (commandId: string, input: Input) => Effect.Effect<A, E>,
+  ) {
+    const inFlight = new Map<string, Deferred.Deferred<A, E>>();
+    return (commandId: string, input: Input) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const existing = inFlight.get(commandId);
+          if (existing !== undefined) return yield* restore(Deferred.await(existing));
+
+          const pending = Deferred.makeUnsafe<A, E>();
+          inFlight.set(commandId, pending);
+          // A caller can disconnect while the service-scoped worker persists the decision.
+          yield* restore(resolve(commandId, input)).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => inFlight.delete(commandId)).pipe(
+                Effect.andThen(Deferred.done(pending, exit)),
+              ),
+            ),
+            Effect.forkIn(scope),
+          );
+          return yield* restore(Deferred.await(pending));
+        }),
+      );
+  }
+
+  const resolveForCommand = singleFlight(decide);
+  const resolveCrossProviderFallbackForCommand = singleFlight(decideFallback);
+
+  const applyPromptDirectives = (text: string) =>
+    Effect.map(config.current, ({ config }) => applyRoutingPromptDirectives(text, config));
 
   const listAliases = Effect.fn("RoutingService.listAliases")(
     function* (): Effect.fn.Return<RoutingAliasesResponse> {
@@ -233,6 +304,7 @@ const make = Effect.fn("RoutingService.make")(function* (classifier?: Stage2Clas
       filePath,
       configEpoch: current.configEpoch,
       loadedAt: current.loadedAt,
+      behavior: toRoutingBehaviorConfig(current.config),
       rawYaml: redactRoutingYaml(current.rawYaml),
       lastError: lastError === null ? null : redactRoutingYaml(lastError),
       lastErrorAt,
@@ -248,6 +320,110 @@ const make = Effect.fn("RoutingService.make")(function* (classifier?: Stage2Clas
       reloadedAt: yield* Clock.currentTimeMillis,
       error: result.ok ? null : redactRoutingYaml(result.error),
     } satisfies RoutingReloadResponse;
+  });
+
+  const configError = (cause: unknown) =>
+    redactRoutingYaml(cause instanceof Error ? cause.message : String(cause));
+  const writeYaml = (filePath: string, contents: string) =>
+    writeFileStringAtomically({ filePath, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+  const readYaml = fileSystem.readFileString(config.filePath);
+  const saveYaml = Effect.fn("RoutingService.saveYaml")(function* (
+    contents: string,
+    backup?: string,
+  ) {
+    yield* Effect.fromResult(parseRoutingConfigYaml(contents));
+    if (backup !== undefined) yield* writeYaml(`${config.filePath}.bak`, backup);
+    return yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        yield* writeYaml(config.filePath, contents);
+        const result = yield* config.reload;
+        if (!result.ok) return yield* new RoutingConfigError({ issues: [result.error] });
+      }),
+    );
+  });
+
+  const updateBehavior = Effect.fn("RoutingService.updateBehavior")(function* (
+    patch: RoutingBehaviorUpdateRequest,
+  ): Effect.fn.Return<RoutingBehaviorUpdateResponse> {
+    return yield* configWriteLock.withPermits(1)(
+      Effect.gen(function* () {
+        const updated = yield* Effect.gen(function* () {
+          const rawYaml = yield* readYaml;
+          yield* Effect.fromResult(parseRoutingConfigYaml(rawYaml));
+          const contents = yield* Effect.try({
+            try: () => updateRoutingBehaviorYaml(rawYaml, patch),
+            catch: configError,
+          });
+          yield* saveYaml(contents);
+        }).pipe(Effect.result);
+        const snapshot = yield* getConfigSnapshot();
+        return {
+          ok: updated._tag === "Success",
+          configEpoch: snapshot.configEpoch,
+          rawYaml: snapshot.rawYaml,
+          behavior: snapshot.behavior,
+          error: updated._tag === "Failure" ? configError(updated.failure) : null,
+        };
+      }),
+    );
+  });
+
+  const autoconfigureConfig = Effect.fn("RoutingService.autoconfigureConfig")(function* ({
+    prompt,
+  }: RoutingAutoconfigureRequest): Effect.fn.Return<RoutingAutoconfigureResponse> {
+    const leaderboard = yield* Effect.tryPromise({
+      try: () => fetchArtificialAnalysisLeaderboard(leaderboardFetcher),
+      catch: configError,
+    }).pipe(Effect.result);
+    const failure = (error: string) =>
+      Effect.map(getConfigSnapshot(), ({ configEpoch, rawYaml }): RoutingAutoconfigureResponse => ({
+        ok: false,
+        configEpoch,
+        rawYaml,
+        matchedModelsCount: 0,
+        providersUsed: [],
+        summary: "Routing configuration was not changed.",
+        error,
+      }));
+    if (leaderboard._tag === "Failure") return yield* failure(leaderboard.failure);
+    return yield* configWriteLock.withPermits(1)(
+      Effect.gen(function* () {
+        const configured = yield* Effect.gen(function* () {
+          const rawYaml = yield* readYaml;
+          const active = yield* Effect.fromResult(parseRoutingConfigYaml(rawYaml));
+          const snapshots = yield* providers.getProviders;
+          const configured = yield* Effect.try({
+            try: () => {
+              const generated = generateRoutingConfig(
+                active,
+                snapshots,
+                leaderboard.success,
+                prompt,
+              );
+              return { ...generated, contents: stringify(generated.config) };
+            },
+            catch: configError,
+          });
+          yield* saveYaml(configured.contents, rawYaml);
+          return configured;
+        }).pipe(Effect.result);
+        if (configured._tag === "Failure") return yield* failure(configError(configured.failure));
+        const { matchedModelsCount, providersUsed } = configured.success;
+        const { configEpoch, rawYaml } = yield* getConfigSnapshot();
+        return {
+          ok: true,
+          configEpoch,
+          rawYaml,
+          matchedModelsCount,
+          providersUsed,
+          summary: `Configured routes using ${matchedModelsCount} matched models across ${providersUsed.length} providers.`,
+          error: null,
+        };
+      }),
+    );
   });
 
   const awaitCursor = (targetSequence: number) =>
@@ -302,11 +478,15 @@ const make = Effect.fn("RoutingService.make")(function* (classifier?: Stage2Clas
 
   return {
     resolveForCommand,
+    resolveCrossProviderFallbackForCommand,
+    applyPromptDirectives,
     getStoredDecision: store.getDecision,
     listAliases,
     getOverview,
     getConfigSnapshot,
     reloadConfig,
+    updateBehavior,
+    autoconfigureConfig,
     getThreadRouting,
     awaitCursor,
     notifyCursor,
@@ -318,6 +498,8 @@ export class RoutingService extends Context.Service<
   Effect.Success<ReturnType<typeof make>>
 >()("t3/routing/service/RoutingService") {
   static readonly layer = Layer.effect(RoutingService, make());
-  static readonly layerWithClassifier = (classifier: Stage2Classifier) =>
-    Layer.effect(RoutingService, make(classifier));
+  static readonly layerWithClassifier = (
+    classifier: Stage2Classifier,
+    leaderboardFetcher?: typeof fetch,
+  ) => Layer.effect(RoutingService, make(classifier, leaderboardFetcher));
 }

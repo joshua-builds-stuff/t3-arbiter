@@ -18,6 +18,8 @@ import {
   type Stage2Request,
 } from "./claudeClassifier.ts";
 import { loadRoutingConfig, parseRoutingConfigYaml, redactRoutingYaml } from "./config.ts";
+import { applyRoutingPromptDirectives } from "./directives.ts";
+import { isRefusalFailure, isRefusalNotice } from "./refusal.ts";
 import { makeCooldownStore } from "./cooldown.ts";
 import {
   listRoutingAliases,
@@ -965,5 +967,50 @@ describe("CooldownStore", () => {
     ]);
     store.clear("antigravity");
     expect(store.listActive(0)).toEqual([]);
+  });
+});
+
+describe("routing behavior", () => {
+  it("defaults omitted behavior fields and appends the parallelism directive once", () => {
+    const prompt = "Implement the renderer.";
+    expect(applyRoutingPromptDirectives(prompt, STARTER)).toBe(prompt);
+    const enabled = parseOrThrow(`${MINIMAL_YAML}
+behavior: { always_maximize_agents: true }
+`);
+    expect(enabled.behavior).toEqual({
+      fallback_on_refusal: true,
+      max_refusal_fallbacks: 2,
+      always_maximize_agents: true,
+    });
+    const directed = applyRoutingPromptDirectives(prompt, enabled);
+    expect(directed).toContain(
+      `${prompt}\n\n[Arbiter Parallelism Mode]\nMaximize parallel execution`,
+    );
+    expect(applyRoutingPromptDirectives(directed, enabled)).toBe(directed);
+    expect(applyRoutingPromptDirectives("", enabled)).toBe("");
+    expect(
+      issuesOf(`${MINIMAL_YAML}
+behavior: { max_refusal_fallbacks: 4 }
+`),
+    ).toContain("max_refusal_fallbacks");
+  });
+
+  it("recognizes provider safeguards and structured ACP refusals", () => {
+    expect(
+      isRefusalNotice(
+        "Fable 5.2's safeguards stopped the response above · continuing once with that noted",
+      ),
+    ).toBe(true);
+    expect(
+      isRefusalNotice(
+        "The agent refused this request. The agent's next turn won't include this message or its reply.",
+      ),
+    ).toBe(true);
+    expect(isRefusalFailure(new Error("API Error: 400 Request rejected by a safeguard."))).toBe(
+      true,
+    );
+    expect(isRefusalFailure({ details: { stopReason: "refusal" } })).toBe(true);
+    expect(isRefusalFailure({ code: "content_filter" })).toBe(true);
+    expect(isRefusalFailure({ code: "ECONNREFUSED", message: "Connection refused" })).toBe(false);
   });
 });

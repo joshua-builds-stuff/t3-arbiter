@@ -1,10 +1,11 @@
+import type { RoutingBehaviorUpdateRequest } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, parseDocument } from "yaml";
 
 import {
   computeConfigEpoch,
@@ -42,6 +43,24 @@ export function parseRoutingConfigYaml(
     return Result.fail(new RoutingConfigError({ issues: [`YAML parse error: ${detail}`] }));
   }
   return decodeRoutingConfig(parsed);
+}
+
+export function updateRoutingBehaviorYaml(rawYaml: string, patch: RoutingBehaviorUpdateRequest) {
+  if (Object.keys(patch).length === 0) return rawYaml;
+  const doc = parseDocument(rawYaml);
+  if (patch.fallbackOnRefusal !== undefined) {
+    doc.setIn(["behavior", "fallback_on_refusal"], patch.fallbackOnRefusal);
+  }
+  if (patch.maxRefusalFallbacks !== undefined) {
+    doc.setIn(
+      ["behavior", "max_refusal_fallbacks"],
+      Math.min(3, Math.max(0, patch.maxRefusalFallbacks)),
+    );
+  }
+  if (patch.alwaysMaximizeAgents !== undefined) {
+    doc.setIn(["behavior", "always_maximize_agents"], patch.alwaysMaximizeAgents);
+  }
+  return doc.toString();
 }
 
 /**

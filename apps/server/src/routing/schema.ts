@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - the config epoch needs a synchronous SHA-256.
 import * as NodeCrypto from "node:crypto";
 
-import { UsageModelPriceOverride } from "@t3tools/contracts";
+import { type RoutingBehaviorConfig, UsageModelPriceOverride } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -124,8 +125,27 @@ export const RoutingPolicy = Schema.Struct({
 });
 export type RoutingPolicy = typeof RoutingPolicy.Type;
 
+const behaviorDefaults = {
+  fallback_on_refusal: true,
+  max_refusal_fallbacks: 2,
+  always_maximize_agents: false,
+};
+
+const RoutingBehaviorSchema = Schema.Struct({
+  fallback_on_refusal: Schema.Boolean.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.fallback_on_refusal)),
+  ),
+  max_refusal_fallbacks: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.max_refusal_fallbacks)),
+  ),
+  always_maximize_agents: Schema.Boolean.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.always_maximize_agents)),
+  ),
+});
+
 export const RoutingConfigSchema = Schema.Struct({
   version: Schema.Literal(1),
+  behavior: RoutingBehaviorSchema.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   providers: Schema.Record(Schema.String, RoutingProviderConfig),
   targets: Schema.Record(Schema.String, RoutingTarget),
   axes: RoutingAxes,
@@ -135,6 +155,14 @@ export const RoutingConfigSchema = Schema.Struct({
   pricing_overrides: Schema.optionalKey(Schema.Record(Schema.String, UsageModelPriceOverride)),
 });
 export type RoutingConfig = typeof RoutingConfigSchema.Type;
+
+export function toRoutingBehaviorConfig(config: RoutingConfig): RoutingBehaviorConfig {
+  return {
+    fallbackOnRefusal: config.behavior.fallback_on_refusal,
+    maxRefusalFallbacks: config.behavior.max_refusal_fallbacks,
+    alwaysMaximizeAgents: config.behavior.always_maximize_agents,
+  };
+}
 
 export const LLM_CLASSIFIER_DEFAULTS = {
   enabled: true,

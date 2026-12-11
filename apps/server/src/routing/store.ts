@@ -32,6 +32,8 @@ export interface RoutingDecision {
   readonly billing: RoutingBilling;
   readonly configEpoch: string;
   readonly ts: number;
+  readonly excludedProvidersJson?: string | null;
+  readonly fallbackFrom?: string | null;
 }
 
 export interface ThreadRoutingRecord {
@@ -126,7 +128,9 @@ const schema = [
     classifier_latency_ms INTEGER,
     billing TEXT NOT NULL,
     config_epoch TEXT NOT NULL,
-    ts INTEGER NOT NULL
+    ts INTEGER NOT NULL,
+    excluded_providers_json TEXT,
+    fallback_from TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS routing_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +211,13 @@ const make = Effect.gen(function* () {
   yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* Effect.forEach(schema, (statement) => sql.unsafe(statement), { discard: true });
+      const columns = yield* sql<{ name: string }>`PRAGMA table_info(routing_decisions)`;
+      if (!columns.some(({ name }) => name === "excluded_providers_json")) {
+        yield* sql`ALTER TABLE routing_decisions ADD COLUMN excluded_providers_json TEXT`;
+      }
+      if (!columns.some(({ name }) => name === "fallback_from")) {
+        yield* sql`ALTER TABLE routing_decisions ADD COLUMN fallback_from TEXT`;
+      }
       const appliedAt = yield* Clock.currentTimeMillis;
       yield* sql`
         INSERT OR IGNORE INTO routing_schema_version (version, applied_at) VALUES (1, ${appliedAt})
@@ -252,7 +263,8 @@ const make = Effect.gen(function* () {
         resolved_provider AS resolvedProvider, resolved_model AS resolvedModel, rationale,
         axes_json AS axesJson, classifier_stage AS classifierStage,
         classifier_model AS classifierModel, classifier_latency_ms AS classifierLatencyMs,
-        billing, config_epoch AS configEpoch, ts
+        billing, config_epoch AS configEpoch, ts,
+        excluded_providers_json AS excludedProvidersJson, fallback_from AS fallbackFrom
       FROM routing_decisions
       WHERE command_id = ${commandId}
     `;
@@ -276,6 +288,8 @@ const make = Effect.gen(function* () {
         billing: decision.billing,
         config_epoch: decision.configEpoch,
         ts: decision.ts,
+        excluded_providers_json: decision.excludedProvidersJson ?? null,
+        fallback_from: decision.fallbackFrom ?? null,
       })}
     `;
   });

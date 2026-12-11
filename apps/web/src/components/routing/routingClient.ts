@@ -4,6 +4,10 @@ import {
   AuthOrchestrationReadScope,
   type EnvironmentId,
   type RoutingAliasesResponse,
+  type RoutingAutoconfigureRequest,
+  type RoutingAutoconfigureResponse,
+  type RoutingBehaviorUpdateRequest,
+  type RoutingBehaviorUpdateResponse,
   type RoutingConfigResponse,
   type RoutingOverviewResponse,
   type RoutingReloadResponse,
@@ -31,6 +35,8 @@ import { useEnvironmentScope } from "../../state/session";
  */
 
 const ROUTING_REQUEST_TIMEOUT_MS = 15_000;
+/** Auto-configure fetches the live Artificial Analysis leaderboard and may refine preferences. */
+const ROUTING_AUTOCONFIGURE_TIMEOUT_MS = 60_000;
 
 type RoutingRequestInput<A, E, R> = Omit<
   Parameters<typeof executeConnectedEnvironmentHttpRequest<"routing", A, E, R>>[0],
@@ -40,6 +46,7 @@ type RoutingRequestInput<A, E, R> = Omit<
 const routingRequest = <A, E, R>(
   environmentId: EnvironmentId,
   input: RoutingRequestInput<A, E, R>,
+  timeoutMs: number = ROUTING_REQUEST_TIMEOUT_MS,
 ) =>
   Effect.flatMap(EnvironmentRegistry.EnvironmentRegistry, (registry) =>
     registry.run(
@@ -47,7 +54,7 @@ const routingRequest = <A, E, R>(
       executeConnectedEnvironmentHttpRequest({
         ...input,
         group: "routing",
-        timeoutMs: ROUTING_REQUEST_TIMEOUT_MS,
+        timeoutMs,
       }),
     ),
   );
@@ -87,6 +94,27 @@ const reloadRoutingConfig = (environmentId: EnvironmentId) =>
     request: ({ client, headers }) => client.reloadConfig({ headers }),
   });
 
+const updateRoutingBehavior = (
+  environmentId: EnvironmentId,
+  payload: RoutingBehaviorUpdateRequest,
+) =>
+  routingRequest(environmentId, {
+    method: "POST",
+    url: (urls) => urls.updateBehavior(),
+    request: ({ client, headers }) => client.updateBehavior({ headers, payload }),
+  });
+
+const autoconfigureRouting = (environmentId: EnvironmentId, payload: RoutingAutoconfigureRequest) =>
+  routingRequest(
+    environmentId,
+    {
+      method: "POST",
+      url: (urls) => urls.autoconfigureConfig(),
+      request: ({ client, headers }) => client.autoconfigureConfig({ headers, payload }),
+    },
+    ROUTING_AUTOCONFIGURE_TIMEOUT_MS,
+  );
+
 /** Runs a one-off routing request (such as a reload) inside the connection runtime. */
 function runRoutingRequest<A, E>(
   effect: Effect.Effect<A, E, EnvironmentRegistry.EnvironmentRegistry | HttpClient.HttpClient>,
@@ -102,6 +130,20 @@ export function requestReloadRoutingConfig(
   environmentId: EnvironmentId,
 ): Promise<RoutingReloadResponse> {
   return runRoutingRequest(reloadRoutingConfig(environmentId));
+}
+
+export function requestUpdateRoutingBehavior(
+  environmentId: EnvironmentId,
+  payload: RoutingBehaviorUpdateRequest,
+): Promise<RoutingBehaviorUpdateResponse> {
+  return runRoutingRequest(updateRoutingBehavior(environmentId, payload));
+}
+
+export function requestAutoconfigureRouting(
+  environmentId: EnvironmentId,
+  payload: RoutingAutoconfigureRequest,
+): Promise<RoutingAutoconfigureResponse> {
+  return runRoutingRequest(autoconfigureRouting(environmentId, payload));
 }
 
 const ROUTING_ATOM_IDLE_TTL_MS = 5 * 60_000;

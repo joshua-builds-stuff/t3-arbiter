@@ -871,34 +871,47 @@ const make = Effect.gen(function* () {
           return command;
         case "thread.create":
         case "message.dispatch": {
-          if (command.modelSelection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) return command;
+          const selection = command.modelSelection;
+          if (selection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) return command;
           if (Option.isNone(routing)) return yield* reject("Arbiter routing is unavailable.");
 
           const stored = yield* routing.value
             .getStoredDecision(command.commandId)
             .pipe(Effect.mapError(reject));
-          if (stored !== null)
-            return { ...command, modelSelection: selectionFromDecision(stored).modelSelection };
-
-          const thread =
-            command.type === "thread.create"
-              ? command
-              : (yield* orchestrator.getThreadRecords(command.threadId, [])).thread;
-          const target = yield* routing.value
-            .resolveForCommand(command.commandId, {
-              alias: command.modelSelection.model,
-              projectId: thread.projectId,
-              projectWorkspaceRoot: thread.worktreePath ?? undefined,
-              title: thread.title,
-              prompt:
-                command.type === "thread.create" ? command.initialMessage?.text : command.text,
-              attachments:
-                command.type === "thread.create"
-                  ? command.initialMessage?.attachments
-                  : command.attachments,
-            })
-            .pipe(Effect.mapError(reject));
-          return { ...command, modelSelection: target.modelSelection };
+          const resolveSelection = Effect.gen(function* () {
+            if (stored !== null) return selectionFromDecision(stored).modelSelection;
+            const thread =
+              command.type === "thread.create"
+                ? command
+                : (yield* orchestrator.getThreadRecords(command.threadId, [])).thread;
+            const target = yield* routing.value
+              .resolveForCommand(command.commandId, {
+                alias: selection.model,
+                projectId: thread.projectId,
+                projectWorkspaceRoot: thread.worktreePath ?? undefined,
+                title: thread.title,
+                prompt:
+                  command.type === "thread.create" ? command.initialMessage?.text : command.text,
+                attachments:
+                  command.type === "thread.create"
+                    ? command.initialMessage?.attachments
+                    : command.attachments,
+              })
+              .pipe(Effect.mapError(reject));
+            return target.modelSelection;
+          });
+          const modelSelection = yield* resolveSelection;
+          if (command.type === "message.dispatch") {
+            const text = yield* routing.value.applyPromptDirectives(command.text);
+            return { ...command, modelSelection, text };
+          }
+          if (command.initialMessage === undefined) return { ...command, modelSelection };
+          const text = yield* routing.value.applyPromptDirectives(command.initialMessage.text);
+          return {
+            ...command,
+            modelSelection,
+            initialMessage: { ...command.initialMessage, text },
+          };
         }
         default:
           return command;

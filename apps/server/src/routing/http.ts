@@ -57,6 +57,16 @@ export const layer = HttpApiBuilder.group(
           Effect.andThen(routing.getConfigSnapshot()),
         ),
       )
+      .handle("updateBehavior", ({ payload }) =>
+        requireEnvironmentScope(AuthSettingsWriteScope).pipe(
+          Effect.andThen(routing.updateBehavior(payload)),
+        ),
+      )
+      .handle("autoconfigureConfig", ({ payload }) =>
+        requireEnvironmentScope(AuthSettingsWriteScope).pipe(
+          Effect.andThen(routing.autoconfigureConfig(payload)),
+        ),
+      )
       .handle("reloadConfig", () =>
         requireEnvironmentScope(AuthSettingsWriteScope).pipe(
           Effect.andThen(routing.reloadConfig()),

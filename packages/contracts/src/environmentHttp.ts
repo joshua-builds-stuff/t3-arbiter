@@ -109,6 +109,10 @@ import {
 } from "./pullRequest.ts";
 import {
   RoutingAliasesResponse,
+  RoutingAutoconfigureRequest,
+  RoutingAutoconfigureResponse,
+  RoutingBehaviorUpdateRequest,
+  RoutingBehaviorUpdateResponse,
   RoutingConfigResponse,
   RoutingOverviewQuery,
   RoutingOverviewResponse,
@@ -919,6 +923,30 @@ class EnvironmentRoutingHttpApi extends HttpApiGroup.make("routing")
       headers: OptionalBearerHeaders,
       success: RoutingReloadResponse,
       error: [EnvironmentOperationForbiddenError, ...EnvironmentRoutingReadErrors],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("updateBehavior", "/api/routing/behavior", {
+      headers: OptionalBearerHeaders,
+      payload: RoutingBehaviorUpdateRequest,
+      success: RoutingBehaviorUpdateResponse,
+      error: [
+        EnvironmentRequestInvalidError,
+        EnvironmentOperationForbiddenError,
+        ...EnvironmentRoutingReadErrors,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("autoconfigureConfig", "/api/routing/autoconfigure", {
+      headers: OptionalBearerHeaders,
+      payload: RoutingAutoconfigureRequest,
+      success: RoutingAutoconfigureResponse,
+      error: [
+        EnvironmentRequestInvalidError,
+        EnvironmentOperationForbiddenError,
+        ...EnvironmentRoutingReadErrors,
+      ],
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 

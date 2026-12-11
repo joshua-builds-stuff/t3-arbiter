@@ -1,6 +1,7 @@
 import {
   isProviderAvailable,
   type ProjectId,
+  type RoutingAxes,
   type ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ServerProvider,
@@ -166,6 +167,82 @@ function matchPolicy(config: RoutingConfig, signals: ClassificationSignals) {
   return index < 0 ? null : { index, policy: config.policies[index]! };
 }
 
+const policyCandidates = (config: RoutingConfig, policy: RoutingConfig["policies"][number]) => [
+  ...expandRef(config, policy.target, "policy", "policy-fallback"),
+  ...(policy.fallback ?? []).flatMap((ref) =>
+    expandRef(config, ref, "policy-fallback", "policy-fallback"),
+  ),
+];
+
+const globalCandidates = (config: RoutingConfig) =>
+  (config.fallback_chain ?? []).flatMap((ref) =>
+    expandRef(config, ref, "global-fallback", "global-fallback"),
+  );
+
+export const resolveCrossProviderFallback = Effect.fn("routing.resolveCrossProviderFallback")(
+  function* ({
+    config,
+    requestedAlias,
+    axes,
+    excludedProviders,
+    availability,
+    now,
+  }: {
+    config: RoutingConfig;
+    requestedAlias: string;
+    axes: RoutingAxes;
+    excludedProviders: ReadonlyArray<string>;
+    availability: ProviderAvailabilityChecker;
+    now?: number;
+  }) {
+    const alias = normalizeRoutingAlias(requestedAlias);
+    const target = Object.hasOwn(config.targets, alias) ? config.targets[alias] : undefined;
+    const signals = applySelection(
+      applySelection(emptySignals(), axes),
+      target?.type === "auto" ? target.force : undefined,
+    );
+    const matched = target?.type === "pinned" ? null : matchPolicy(config, signals);
+    const preferred =
+      target?.type === "pinned"
+        ? expandRef(config, alias, "pinned", "pinned")
+        : matched === null
+          ? []
+          : policyCandidates(config, matched.policy);
+    const excluded = new Set(excludedProviders);
+    const at = now ?? (yield* Clock.currentTimeMillis);
+    const candidates = dedupeCandidates([
+      ...preferred,
+      ...globalCandidates(config),
+      ...config.policies.flatMap((policy) => policyCandidates(config, policy)),
+      ...Object.keys(config.targets).flatMap((name) => expandRef(config, name, "pinned", "pinned")),
+    ]);
+    const candidate = candidates.find(
+      (candidate) => !excluded.has(candidate.provider) && availability(candidate, at) === null,
+    );
+    if (candidate === undefined) return null;
+    const { provider, model } = candidate;
+    const rationale = `Refusal fallback after ${excludedProviders.join(", ")}: ${formatRationale({
+      alias,
+      signals,
+      skipped: [],
+      resolved: candidate,
+    })}`;
+    return {
+      decision: {
+        requestedAlias: alias,
+        resolvedProvider: provider,
+        resolvedModel: model,
+        rationale,
+        classifierStage: "fallback" as const,
+        billing: config.providers[provider]?.billing ?? "subscription",
+      },
+      provider,
+      model,
+      rationale,
+    };
+  },
+);
+
 function formatRationale(input: {
   readonly alias: string;
   readonly signals: Pick<ClassificationSignals, "domain" | "difficulty" | "capabilities" | "tags">;
@@ -318,9 +395,7 @@ export const resolveRoute = Effect.fn("routing.resolveRoute")(function* (
     });
   }
   const now = input.now ?? (yield* Clock.currentTimeMillis);
-  const globalFallbacks = (config.fallback_chain ?? []).flatMap((ref) =>
-    expandRef(config, ref, "global-fallback", "global-fallback"),
-  );
+  const globalFallbacks = globalCandidates(config);
 
   let classification: Classification;
   let policyIndex: number | null = null;
@@ -333,13 +408,7 @@ export const resolveRoute = Effect.fn("routing.resolveRoute")(function* (
     const matched = matchPolicy(config, classification.signals);
     policyIndex = matched?.index ?? null;
     chain = matched
-      ? [
-          ...expandRef(config, matched.policy.target, "policy", "policy-fallback"),
-          ...(matched.policy.fallback ?? []).flatMap((ref) =>
-            expandRef(config, ref, "policy-fallback", "policy-fallback"),
-          ),
-          ...globalFallbacks,
-        ]
+      ? [...policyCandidates(config, matched.policy), ...globalFallbacks]
       : globalFallbacks;
   }
 

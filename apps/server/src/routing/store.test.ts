@@ -104,11 +104,56 @@ describe("RoutingStore", () => {
         const store = yield* RoutingStore;
         const alternative = { ...decision, resolvedModel: "gpt-6.2-sol" };
         expect(yield* store.getDecision(decision.commandId)).toBeNull();
-        expect(yield* store.getOrInsertDecision(decision)).toEqual(decision);
-        expect(yield* store.getOrInsertDecision(alternative)).toEqual(decision);
-        expect(yield* store.getDecision(decision.commandId)).toEqual(decision);
+        const persisted = { ...decision, excludedProvidersJson: null, fallbackFrom: null };
+        expect(yield* store.getOrInsertDecision(decision)).toEqual(persisted);
+        expect(yield* store.getOrInsertDecision(alternative)).toEqual(persisted);
+        expect(yield* store.getDecision(decision.commandId)).toEqual(persisted);
       }),
     ),
+  );
+
+  it.effect("adds fallback provenance to an existing routing database", () =>
+    withTempDirectory((directory, path) => {
+      const filename = path.join(directory, "routing.sqlite");
+      const legacy = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE routing_decisions (
+          command_id TEXT PRIMARY KEY, requested_alias TEXT NOT NULL,
+          resolved_provider TEXT NOT NULL, resolved_model TEXT NOT NULL,
+          rationale TEXT NOT NULL, axes_json TEXT, classifier_stage TEXT NOT NULL,
+          classifier_model TEXT, classifier_latency_ms INTEGER, billing TEXT NOT NULL,
+          config_epoch TEXT NOT NULL, ts INTEGER NOT NULL
+        )`;
+        yield* sql`INSERT INTO routing_decisions VALUES (
+          ${decision.commandId}, ${decision.requestedAlias}, ${decision.resolvedProvider},
+          ${decision.resolvedModel}, ${decision.rationale}, NULL, ${decision.classifierStage},
+          NULL, NULL, ${decision.billing}, ${decision.configEpoch}, ${decision.ts}
+        )`;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+      const fallback = {
+        ...decision,
+        commandId: "fallback-command",
+        excludedProvidersJson: '["claudeAgent"]',
+        fallbackFrom: "refused-run",
+      };
+      const layer = RoutingStore.layerForFile(filename);
+      return Effect.gen(function* () {
+        yield* legacy;
+        yield* Effect.gen(function* () {
+          const store = yield* RoutingStore;
+          expect(yield* store.getDecision(decision.commandId)).toEqual({
+            ...decision,
+            excludedProvidersJson: null,
+            fallbackFrom: null,
+          });
+          yield* store.getOrInsertDecision(fallback);
+        }).pipe(Effect.provide(layer));
+        yield* Effect.gen(function* () {
+          const store = yield* RoutingStore;
+          expect(yield* store.getDecision(fallback.commandId)).toEqual(fallback);
+        }).pipe(Effect.provide(layer));
+      });
+    }),
   );
 
   it.effect("commits the cursor with routing writes and rolls both back on failure", () =>

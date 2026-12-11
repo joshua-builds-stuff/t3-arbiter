@@ -127,15 +127,55 @@ export const RoutingOverviewResponse = Schema.Struct({
 });
 export type RoutingOverviewResponse = typeof RoutingOverviewResponse.Type;
 
+export const RoutingBehaviorConfig = Schema.Struct({
+  fallbackOnRefusal: Schema.Boolean,
+  maxRefusalFallbacks: NonNegativeInt,
+  alwaysMaximizeAgents: Schema.Boolean,
+});
+export type RoutingBehaviorConfig = typeof RoutingBehaviorConfig.Type;
+
 export const RoutingConfigResponse = Schema.Struct({
   filePath: Schema.String,
   configEpoch: Schema.String,
   loadedAt: Schema.Number,
   rawYaml: Schema.String,
+  behavior: RoutingBehaviorConfig,
   lastError: Schema.NullOr(Schema.String),
   lastErrorAt: Schema.NullOr(Schema.Number),
 });
 export type RoutingConfigResponse = typeof RoutingConfigResponse.Type;
+
+export const RoutingBehaviorUpdateRequest = Schema.Struct({
+  fallbackOnRefusal: Schema.optionalKey(Schema.Boolean),
+  maxRefusalFallbacks: Schema.optionalKey(NonNegativeInt),
+  alwaysMaximizeAgents: Schema.optionalKey(Schema.Boolean),
+});
+export type RoutingBehaviorUpdateRequest = typeof RoutingBehaviorUpdateRequest.Type;
+
+export const RoutingBehaviorUpdateResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  configEpoch: Schema.String,
+  behavior: RoutingBehaviorConfig,
+  rawYaml: Schema.String,
+  error: Schema.NullOr(Schema.String),
+});
+export type RoutingBehaviorUpdateResponse = typeof RoutingBehaviorUpdateResponse.Type;
+
+export const RoutingAutoconfigureRequest = Schema.Struct({
+  prompt: Schema.optionalKey(Schema.String),
+});
+export type RoutingAutoconfigureRequest = typeof RoutingAutoconfigureRequest.Type;
+
+export const RoutingAutoconfigureResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  configEpoch: Schema.String,
+  rawYaml: Schema.String,
+  matchedModelsCount: NonNegativeInt,
+  providersUsed: Schema.Array(Schema.String),
+  summary: Schema.String,
+  error: Schema.NullOr(Schema.String),
+});
+export type RoutingAutoconfigureResponse = typeof RoutingAutoconfigureResponse.Type;
 
 export const RoutingReloadResponse = Schema.Struct({
   ok: Schema.Boolean,

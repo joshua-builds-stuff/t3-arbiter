@@ -136,7 +136,9 @@ import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
-import { RoutingLayer, RoutingRuntimeLayer } from "./routing/index.ts";
+import * as RoutingHttp from "./routing/http.ts";
+import { RoutingCoreLayer } from "./routing/index.ts";
+import { TelemetryReactorLayer } from "./routing/telemetryReactor.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -695,17 +697,16 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerOrchestrationApplication = Layer.merge(
+const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
   NativeChildWorkQuery.layer,
+  TelemetryReactorLayer.pipe(
+    Layer.provideMerge(Layer.mergeAll(RuntimeLayer.layerEventSink, ProjectionStoreV2.layer)),
+  ),
 ).pipe(
   Layer.provideMerge(layerCheckpointStore),
   Layer.provideMerge(layerOrchestrationV2Runtime),
-  Layer.provideMerge(
-    RoutingRuntimeLayer.pipe(
-      Layer.provideMerge(Layer.mergeAll(RuntimeLayer.layerEventSink, ProjectionStoreV2.layer)),
-    ),
-  ),
+  Layer.provideMerge(RoutingCoreLayer),
 );
 
 const layerThreadSettlementWorker = Layer.effectDiscard(
@@ -943,7 +944,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(PeerClientPairingHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
-      Layer.provide(RoutingLayer),
+      Layer.provide(RoutingHttp.layer),
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),

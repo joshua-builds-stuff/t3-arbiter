@@ -1,8 +1,13 @@
-import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+  type RoutingBehaviorConfig,
+  type RoutingConfigResponse,
+} from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT, useLocale, useMessages } from "gt-react";
-import { CircleAlertIcon, RotateCwIcon } from "lucide-react";
-import { useState } from "react";
+import { CircleAlertIcon, CircleCheckIcon, FileCogIcon, RotateCwIcon } from "lucide-react";
+import { useId, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useEnvironmentScope } from "../../state/session";
@@ -10,11 +15,15 @@ import { resolveHour12 } from "../../timestampFormat";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
+import { Switch } from "../ui/switch";
+import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import {
   refreshRoutingAliases,
   refreshRoutingConfig,
+  requestAutoconfigureRouting,
   requestReloadRoutingConfig,
+  requestUpdateRoutingBehavior,
   useRoutingConfig,
 } from "./routingClient";
 import { formatRoutingTime } from "./routingFormat";
@@ -24,7 +33,268 @@ type ReloadStatus =
   | { readonly phase: "reloading" }
   | { readonly phase: "done"; readonly ok: boolean; readonly message: string };
 
-/** The live `routing.yaml`, read-only, with a reload that re-reads it from disk. */
+type BehaviorToggleKey = "fallbackOnRefusal" | "alwaysMaximizeAgents";
+
+/**
+ * The behavior a successful update returned, kept until the refreshed config arrives so the
+ * switch does not flicker back to the value it had before the write.
+ */
+interface BehaviorOverride {
+  readonly fromEpoch: string;
+  readonly behavior: RoutingBehaviorConfig;
+}
+
+type AutoconfigureStatus =
+  | { readonly phase: "idle" }
+  | { readonly phase: "running" }
+  | { readonly phase: "done"; readonly ok: boolean; readonly message: string };
+
+function useErrorMessage() {
+  const gt = useGT();
+  const resolve = useMessages();
+  return (error: unknown) =>
+    (error instanceof Error ? thrownErrorMessage(error, resolve) : null) ??
+    gt`Could not reach the routing service.`;
+}
+
+function refreshAfterRoutingWrite(
+  environmentId: EnvironmentId,
+  onChanged: (() => void) | undefined,
+): void {
+  refreshRoutingConfig(environmentId);
+  refreshRoutingAliases(environmentId);
+  onChanged?.();
+}
+
+function BehaviorToggleRow(props: {
+  title: string;
+  description: string;
+  checked: boolean;
+  disabled: boolean;
+  busy: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const descriptionId = useId();
+  return (
+    <label className="flex items-start justify-between gap-4 border-b px-4 py-3 last:border-b-0">
+      <span className="min-w-0 space-y-1">
+        <span className="block text-sm font-medium">{props.title}</span>
+        <span id={descriptionId} className="block text-xs leading-relaxed text-muted-foreground">
+          {props.description}
+        </span>
+      </span>
+      <Switch
+        checked={props.checked}
+        disabled={props.disabled}
+        aria-busy={props.busy}
+        aria-label={props.title}
+        aria-describedby={descriptionId}
+        onCheckedChange={(checked) => props.onCheckedChange(Boolean(checked))}
+      />
+    </label>
+  );
+}
+
+/** Behavior switches stored in `routing.yaml`; each toggle writes through immediately. */
+function RoutingBehaviorSection(props: {
+  environmentId: EnvironmentId;
+  data: RoutingConfigResponse;
+  canWrite: boolean;
+  onChanged: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const errorMessage = useErrorMessage();
+  const [pendingKey, setPendingKey] = useState<BehaviorToggleKey | null>(null);
+  const [override, setOverride] = useState<BehaviorOverride | null>(null);
+  const behavior =
+    override !== null && override.fromEpoch === props.data.configEpoch
+      ? override.behavior
+      : props.data.behavior;
+
+  const update = async (key: BehaviorToggleKey, value: boolean) => {
+    if (!props.canWrite || pendingKey !== null) return;
+    const environmentId = props.environmentId;
+    const fromEpoch = props.data.configEpoch;
+    setPendingKey(key);
+    try {
+      const result = await requestUpdateRoutingBehavior(environmentId, { [key]: value });
+      if (result.ok) {
+        setOverride({ fromEpoch, behavior: result.behavior });
+        toastManager.add({ type: "success", title: gt`Routing behavior updated` });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: gt`Routing behavior not updated`,
+          description: result.error ?? gt`The routing config was not changed.`,
+        });
+      }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Routing behavior not updated`,
+        description: errorMessage(error),
+      });
+    }
+    setPendingKey(null);
+    refreshAfterRoutingWrite(environmentId, props.onChanged);
+  };
+
+  const disabled = !props.canWrite || pendingKey !== null;
+
+  return (
+    <section className="min-w-0 overflow-hidden rounded-xl border bg-card text-card-foreground">
+      <header className="space-y-1 border-b px-4 py-3">
+        <h3 className="text-sm font-semibold">
+          <T>Routing behavior</T>
+        </h3>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {props.canWrite ? (
+            <T>Changes are written to routing.yaml and apply to the next routed turn.</T>
+          ) : (
+            <T>Changing routing behavior needs settings access.</T>
+          )}
+        </p>
+      </header>
+      <BehaviorToggleRow
+        title={gt`Fallback to another provider on refusal`}
+        description={gt`When a model's safeguards refuse a request before any tools or edits run, Arbiter automatically retries on the next best model from a different provider.`}
+        checked={behavior.fallbackOnRefusal}
+        disabled={disabled}
+        busy={pendingKey === "fallbackOnRefusal"}
+        onCheckedChange={(checked) => void update("fallbackOnRefusal", checked)}
+      />
+      <BehaviorToggleRow
+        title={gt`Always deploy max agents`}
+        description={gt`Arbiter appends a parallelism directive to routed turns, instructing the model to decompose the work and deploy as many non-overlapping parallel agents as practical.`}
+        checked={behavior.alwaysMaximizeAgents}
+        disabled={disabled}
+        busy={pendingKey === "alwaysMaximizeAgents"}
+        onCheckedChange={(checked) => void update("alwaysMaximizeAgents", checked)}
+      />
+    </section>
+  );
+}
+
+/** Regenerates `routing.yaml` from the live Artificial Analysis leaderboard. */
+function RoutingAutoconfigureSection(props: {
+  environmentId: EnvironmentId;
+  canWrite: boolean;
+  onChanged: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const errorMessage = useErrorMessage();
+  const promptId = useId();
+  const [prompt, setPrompt] = useState("");
+  const [status, setStatus] = useState<AutoconfigureStatus>({ phase: "idle" });
+  const running = status.phase === "running";
+
+  const run = async () => {
+    if (!props.canWrite || running) return;
+    const environmentId = props.environmentId;
+    const trimmedPrompt = prompt.trim();
+    setStatus({ phase: "running" });
+    try {
+      const result = await requestAutoconfigureRouting(
+        environmentId,
+        trimmedPrompt === "" ? {} : { prompt: trimmedPrompt },
+      );
+      if (result.ok) {
+        const message =
+          result.summary.trim() !== ""
+            ? result.summary
+            : gt`Matched ${{ count: result.matchedModelsCount }} models across ${{ providers: result.providersUsed.join(", ") }}.`;
+        setStatus({ phase: "done", ok: true, message });
+        toastManager.add({
+          type: "success",
+          title: gt`Routing auto-configured`,
+          description: message,
+        });
+      } else {
+        const message = result.error ?? gt`The routing config was not regenerated.`;
+        setStatus({ phase: "done", ok: false, message });
+        toastManager.add({
+          type: "error",
+          title: gt`Auto-configure failed`,
+          description: message,
+        });
+      }
+    } catch (error) {
+      const message = errorMessage(error);
+      setStatus({ phase: "done", ok: false, message });
+      toastManager.add({ type: "error", title: gt`Auto-configure failed`, description: message });
+    }
+    refreshAfterRoutingWrite(environmentId, props.onChanged);
+  };
+
+  return (
+    <section className="min-w-0 overflow-hidden rounded-xl border bg-card text-card-foreground">
+      <header className="space-y-1 border-b px-4 py-3">
+        <h3 className="text-sm font-semibold">
+          <T>Auto-configure from Artificial Analysis</T>
+        </h3>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          <T>
+            Fetches the live Artificial Analysis leaderboard, matches its benchmarks against your
+            enabled providers and models, and regenerates routing.yaml: policies, cross-provider
+            fallbacks, aliases and pricing.
+          </T>
+        </p>
+      </header>
+      <div className="flex flex-col gap-3 px-4 py-3">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={promptId} className="text-xs font-medium text-muted-foreground">
+            <T>Preferences (optional)</T>
+          </label>
+          <Textarea
+            id={promptId}
+            size="sm"
+            rows={2}
+            value={prompt}
+            disabled={!props.canWrite || running}
+            placeholder={gt`Optional preferences, e.g. prioritize speed for coding, prefer Codex for debugging, keep costs low...`}
+            onChange={(event) => setPrompt(event.target.value)}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {props.canWrite ? (
+              <T>This replaces the current routing.yaml.</T>
+            ) : (
+              <T>Auto-configure needs settings access.</T>
+            )}
+          </span>
+          <Button
+            size="compact"
+            disabled={!props.canWrite || running}
+            aria-busy={running}
+            onClick={() => void run()}
+          >
+            <FileCogIcon />
+            {running ? <T>Auto-configuring...</T> : <T>Auto-Configure (Artificial Analysis)</T>}
+          </Button>
+        </div>
+        {status.phase === "done" ? (
+          <Alert variant={status.ok ? "success" : "error"}>
+            {status.ok ? <CircleCheckIcon /> : <CircleAlertIcon />}
+            <AlertTitle>
+              {status.ok ? <T>routing.yaml regenerated</T> : <T>Auto-configure failed</T>}
+            </AlertTitle>
+            <AlertDescription>
+              <span role="status" className="whitespace-pre-wrap break-words">
+                {status.message}
+              </span>
+            </AlertDescription>
+          </Alert>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * The live `routing.yaml` with behavior switches, Artificial Analysis auto-configure, and a
+ * reload that re-reads the file from disk.
+ */
 export function RoutingConfigViewer(props: {
   environmentId: EnvironmentId | null;
   onReloaded?: () => void;
@@ -98,6 +368,21 @@ export function RoutingConfigViewer(props: {
 
   return (
     <div className="flex flex-col gap-4">
+      {props.environmentId !== null ? (
+        <>
+          <RoutingBehaviorSection
+            environmentId={props.environmentId}
+            data={data}
+            canWrite={canReload}
+            onChanged={props.onReloaded}
+          />
+          <RoutingAutoconfigureSection
+            environmentId={props.environmentId}
+            canWrite={canReload}
+            onChanged={props.onReloaded}
+          />
+        </>
+      ) : null}
       {data.lastError !== null ? (
         <Alert variant="error">
           <CircleAlertIcon />

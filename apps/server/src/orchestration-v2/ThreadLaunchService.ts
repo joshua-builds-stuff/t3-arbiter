@@ -1514,9 +1514,13 @@ const make = Effect.gen(function* () {
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
       let effectiveModelSelection = input.modelSelection;
+      let initialMessageText = input.initialMessage?.text;
       if (effectiveModelSelection.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
         const failRouting = mapError(input, "create-thread", input.threadId);
         if (Option.isNone(routing)) return yield* failRouting("Arbiter routing is unavailable.");
+        if (initialMessageText !== undefined) {
+          initialMessageText = yield* routing.value.applyPromptDirectives(initialMessageText);
+        }
         const stored = yield* routing.value
           .getStoredDecision(input.commandId)
           .pipe(Effect.mapError(failRouting));
@@ -1630,7 +1634,7 @@ const make = Effect.gen(function* () {
                   (yield* ids.allocate
                     .message({ threadId: candidateThreadId, ordinal: 1 })
                     .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
-                text: input.initialMessage.text,
+                text: initialMessageText ?? input.initialMessage.text,
                 ...(input.initialMessage.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: input.initialMessage.scheduledTaskId }),

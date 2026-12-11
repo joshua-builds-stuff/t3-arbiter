@@ -1,9 +1,16 @@
-import type { OrchestrationV2StoredEvent } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
+  type RunId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -19,10 +26,14 @@ import {
   ProjectionStoreReadError,
   ProjectionStoreV2,
 } from "../orchestration-v2/ProjectionStore.ts";
-import { isTerminalRunStatus } from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  isTerminalRunStatus,
+  ThreadManagementService,
+} from "../orchestration-v2/ThreadManagementService.ts";
 import { PersistenceDecodeError } from "../persistence/Errors.ts";
 import { CooldownStore, type RecordUsageLimitInput } from "./cooldown.ts";
 import { calculateTurnCost } from "./pricing.ts";
+import { isNonMutatingTurnItem, isRefusalFailure, isRefusalNotice } from "./refusal.ts";
 import { decodeRoutingAxes, RoutingService } from "./service.ts";
 import { RoutingStore, type RoutingDecision } from "./store.ts";
 import { RoutingConfigStore } from "./watcher.ts";
@@ -33,12 +44,37 @@ const isEventReadError = Schema.is(EventStoreReadEventsError);
 const isPersistenceDecodeError = Schema.is(PersistenceDecodeError);
 const isReplayDecodeFailure = (error: EventSinkV2Error | SqlError) =>
   isEventReadError(error.cause) && isPersistenceDecodeError(error.cause.cause);
-const encodeValues = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+const valuesJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const encodeValues = Schema.encodeEffect(valuesJson);
+const decodeValues = Schema.decodeEffect(valuesJson);
 const backoff = Schedule.exponential("25 millis").pipe(
   Schedule.modifyDelay(({ duration }) =>
     Effect.succeed(Duration.min(duration, Duration.seconds(5))),
   ),
 );
+
+interface RunRefusalState {
+  refusalReason: string | null;
+  hasMutatingActivity: boolean;
+  userPromptText: string | null;
+}
+
+const initialRunRefusalState = (): RunRefusalState => ({
+  refusalReason: null,
+  hasMutatingActivity: false,
+  userPromptText: null,
+});
+
+function trackTurnItem(state: RunRefusalState, item: OrchestrationV2TurnItem) {
+  if (!isNonMutatingTurnItem(item)) state.hasMutatingActivity = true;
+  if (item.type === "user_message" && item.text.trim()) state.userPromptText ??= item.text;
+  if (item.type === "system_notice" && isRefusalNotice(`${item.title ?? ""} ${item.message}`)) {
+    state.refusalReason ??= item.message || item.title;
+  }
+  if (item.type === "error" && isRefusalFailure(item.failure)) {
+    state.refusalReason ??= item.failure.message;
+  }
+}
 
 export const TelemetryReactorLayer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -48,6 +84,8 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
     const projections = yield* ProjectionStoreV2;
     const config = yield* RoutingConfigStore;
     const cooldowns = yield* CooldownStore;
+    const threads = yield* ThreadManagementService;
+    const refusalStates = new Map<RunId, RunRefusalState>();
 
     const findRunDecision = Effect.fn("RoutingTelemetry.findRunDecision")(function* (
       commandId: string | null,
@@ -72,6 +110,87 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
         axesJson: decision.axesJson,
         updatedAt: DateTime.toEpochMillis(event.occurredAt),
       });
+
+    const fallbackOnTerminalRun = Effect.fn("RoutingTelemetry.fallbackOnTerminalRun")(function* ({
+      event,
+    }: OrchestrationV2StoredEvent) {
+      if (event.type !== "run.updated") return;
+      const run = event.payload;
+      if (run.status !== "completed" && run.status !== "failed") return;
+      const { config: current } = yield* config.current;
+      if (!current.behavior.fallback_on_refusal || current.behavior.max_refusal_fallbacks === 0)
+        return;
+
+      let state = refusalStates.get(run.id);
+      const refused = isRefusalFailure("failure" in run ? run.failure : undefined);
+      if (
+        state?.hasMutatingActivity ||
+        (state !== undefined && !refused && state.refusalReason === null)
+      ) {
+        return;
+      }
+      const existing = yield* store.getRoutingEventByRunId(run.id);
+      if (existing === null || existing.status !== "dispatched") return;
+      // A concrete message can inherit ledger attribution from the thread without being Arbiter-routed.
+      const decision = yield* store.getDecision(existing.commandId);
+      if (decision === null) return;
+      const prior =
+        decision.excludedProvidersJson == null
+          ? []
+          : yield* decodeValues(decision.excludedProvidersJson);
+      const excludedProviders = [...prior, run.providerInstanceId];
+      if (excludedProviders.length > current.behavior.max_refusal_fallbacks) return;
+
+      if (state === undefined) {
+        // After restart, earlier turn items may already be behind the saved cursor.
+        const projected = yield* projections.getThreadRecords(event.threadId, ["turnItems"], {
+          turnItemRunIds: [run.id],
+        });
+        state = initialRunRefusalState();
+        for (const item of projected.turnItems) trackTurnItem(state, item);
+      }
+      if (state.hasMutatingActivity || (!refused && state.refusalReason === null)) return;
+      const thread = yield* projections.getThreadShell(event.threadId);
+      if (thread === null || thread.deletedAt !== null || thread.archivedAt !== null) return;
+      const message = yield* projections.getRunMessage(event.threadId, run.id);
+      const prompt = message?.text || state.userPromptText;
+      if (!prompt?.trim()) return;
+
+      const commandId = CommandId.make(`arbiter-refusal-fallback:${run.id}`);
+      const committed = yield* eventSink.readByCommandId({ commandId }).pipe(Stream.runHead);
+      if (Option.isSome(committed)) return;
+      const fallback = yield* routing.resolveCrossProviderFallbackForCommand(commandId, {
+        requestedAlias: decision.requestedAlias,
+        axes: decision.axesJson === null ? {} : yield* decodeRoutingAxes(decision.axesJson),
+        excludedProviders,
+        fallbackFrom: run.id,
+        projectId: thread.projectId,
+      });
+      if (fallback === null) return;
+
+      yield* threads.dispatch({
+        commandId,
+        type: "message.dispatch",
+        createdBy: "system",
+        creationSource: "server",
+        threadId: event.threadId,
+        messageId: MessageId.make(commandId),
+        modelSelection: fallback.modelSelection,
+        text: yield* routing.applyPromptDirectives(prompt),
+        attachments: message?.attachments ?? [],
+        ...(message?.context === undefined ? {} : { context: message.context }),
+        ...(run.freshContext === undefined ? {} : { freshContext: run.freshContext }),
+        ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* Effect.logInfo("Dispatched Arbiter refusal fallback", {
+        runId: run.id,
+        commandId,
+        fromProvider: run.providerInstanceId,
+        toProvider: fallback.modelSelection.instanceId,
+        model: fallback.modelSelection.model,
+      });
+    });
 
     const handle = Effect.fn("RoutingTelemetry.handle")(function* (
       stored: OrchestrationV2StoredEvent,
@@ -143,11 +262,18 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
             status: "dispatched",
           });
           if (run.rootNodeId !== null) yield* store.addRunRootNode(run.id, run.rootNodeId);
-          if (decision !== null) yield* writeThreadRouting(stored, decision);
+          if (decision !== null) {
+            yield* writeThreadRouting(stored, decision);
+            if (!refusalStates.has(run.id)) refusalStates.set(run.id, initialRunRefusalState());
+          }
           return;
         }
         case "run.updated": {
           const run = event.payload;
+          const state = refusalStates.get(run.id);
+          if (state !== undefined && "failure" in run && isRefusalFailure(run.failure)) {
+            state.refusalReason ??= "Provider refusal";
+          }
           const existing = yield* store.getRoutingEventByRunId(run.id);
           if (existing === null) return;
           if (run.rootNodeId !== null) yield* store.addRunRootNode(run.id, run.rootNodeId);
@@ -212,8 +338,11 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
           return;
         }
         case "turn-item.updated": {
-          const runId = event.runId;
-          if (runId === undefined || event.payload.type !== "error") return;
+          const runId = event.runId ?? event.payload.runId;
+          if (runId === null) return;
+          const state = refusalStates.get(runId);
+          if (state !== undefined) trackTurnItem(state, event.payload);
+          if (event.payload.type !== "error") return;
           const existing = yield* store.getRoutingEventByRunId(runId);
           if (existing === null) return;
           const { failure } = event.payload;
@@ -248,44 +377,69 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
       }
     });
 
+    const tryRefusalFallback = (stored: OrchestrationV2StoredEvent) => {
+      const { event } = stored;
+      if (event.type !== "run.updated" || !isTerminalRunStatus(event.payload.status)) {
+        return Effect.void;
+      }
+      // Dispatch outside the ledger transaction, before advancing the cursor. On replay the same
+      // command receipt prevents a second dispatch if the process stopped after the first commit.
+      return fallbackOnTerminalRun(stored).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Arbiter refusal fallback could not be dispatched", {
+                runId: event.payload.id,
+                sequence: stored.sequence,
+              }),
+        ),
+      );
+    };
+
     const process = (stored: OrchestrationV2StoredEvent) =>
-      store
-        .withCursorTransaction(stored.sequence, () => handle(stored))
-        .pipe(
-          Effect.catchCause((cause) => {
-            const error = Cause.squash(cause);
-            if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
-            const sqlError = isProjectionReadError(error) ? error.cause : error;
-            if (
-              isSqlError(sqlError) &&
-              sqlError.reason._tag !== "ConstraintError" &&
-              sqlError.reason._tag !== "UniqueViolation"
-            ) {
-              return Effect.fail(sqlError);
-            }
-            // The failed transaction rolled back before the poison event is marked handled.
-            return Effect.logWarning("Skipping invalid routing telemetry event", {
-              sequence: stored.sequence,
-              type: stored.event.type,
-              error,
-            }).pipe(
-              Effect.andThen(store.withCursorTransaction(stored.sequence, () => Effect.void)),
-            );
+      tryRefusalFallback(stored).pipe(
+        Effect.andThen(store.withCursorTransaction(stored.sequence, () => handle(stored))),
+        Effect.catchCause((cause) => {
+          const error = Cause.squash(cause);
+          if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+          const sqlError = isProjectionReadError(error) ? error.cause : error;
+          if (
+            isSqlError(sqlError) &&
+            sqlError.reason._tag !== "ConstraintError" &&
+            sqlError.reason._tag !== "UniqueViolation"
+          ) {
+            return Effect.fail(sqlError);
+          }
+          // The failed transaction rolled back before the poison event is marked handled.
+          return Effect.logWarning("Skipping invalid routing telemetry event", {
+            sequence: stored.sequence,
+            type: stored.event.type,
+            error,
+          }).pipe(Effect.andThen(store.withCursorTransaction(stored.sequence, () => Effect.void)));
+        }),
+        Effect.tapError((cause) =>
+          Effect.logWarning("Retrying routing telemetry event", {
+            sequence: stored.sequence,
+            cause,
           }),
-          Effect.tapError((cause) =>
-            Effect.logWarning("Retrying routing telemetry event", {
-              sequence: stored.sequence,
-              cause,
-            }),
-          ),
-          Effect.retry(backoff),
-          Effect.tap((cooldown) =>
-            cooldown === undefined
-              ? Effect.void
-              : Effect.sync(() => cooldowns.recordUsageLimit(cooldown)),
-          ),
-          Effect.andThen(routing.notifyCursor(stored.sequence)),
-        );
+        ),
+        Effect.retry(backoff),
+        Effect.tap((cooldown) =>
+          cooldown === undefined
+            ? Effect.void
+            : Effect.sync(() => cooldowns.recordUsageLimit(cooldown)),
+        ),
+        Effect.tap(() =>
+          Effect.sync(() => {
+            const { event } = stored;
+            if (event.type === "run.updated" && isTerminalRunStatus(event.payload.status)) {
+              refusalStates.delete(event.payload.id);
+            }
+          }),
+        ),
+        Effect.andThen(routing.notifyCursor(stored.sequence)),
+      );
 
     // A replay page can fail before yielding any rows. Bisect bounded reads to identify
     // the exact invalid sequence without skipping earlier events from that page.
