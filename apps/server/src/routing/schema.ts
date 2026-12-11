@@ -1,7 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - the config epoch needs a synchronous SHA-256.
 import * as NodeCrypto from "node:crypto";
 
-import { type RoutingBehaviorConfig, UsageModelPriceOverride } from "@t3tools/contracts";
+import {
+  type RoutingBehaviorConfig,
+  RoutingDefaultEffort,
+  UsageModelPriceOverride,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -129,6 +133,7 @@ const behaviorDefaults = {
   fallback_on_refusal: true,
   max_refusal_fallbacks: 2,
   always_maximize_agents: false,
+  default_effort: "default" as const,
 };
 
 const RoutingBehaviorSchema = Schema.Struct({
@@ -140,6 +145,9 @@ const RoutingBehaviorSchema = Schema.Struct({
   ),
   always_maximize_agents: Schema.Boolean.pipe(
     Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.always_maximize_agents)),
+  ),
+  default_effort: RoutingDefaultEffort.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.default_effort)),
   ),
 });
 
@@ -161,6 +169,7 @@ export function toRoutingBehaviorConfig(config: RoutingConfig): RoutingBehaviorC
     fallbackOnRefusal: config.behavior.fallback_on_refusal,
     maxRefusalFallbacks: config.behavior.max_refusal_fallbacks,
     alwaysMaximizeAgents: config.behavior.always_maximize_agents,
+    defaultEffort: config.behavior.default_effort,
   };
 }
 

@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ServerProvider } from "@t3tools/contracts";
+import { ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -18,7 +18,7 @@ import {
   type Stage2Request,
 } from "./claudeClassifier.ts";
 import { loadRoutingConfig, parseRoutingConfigYaml, redactRoutingYaml } from "./config.ts";
-import { applyRoutingPromptDirectives } from "./directives.ts";
+import { applyDefaultEffortOption, applyRoutingPromptDirectives } from "./directives.ts";
 import { isRefusalFailure, isRefusalNotice } from "./refusal.ts";
 import { makeCooldownStore } from "./cooldown.ts";
 import {
@@ -981,6 +981,7 @@ behavior: { always_maximize_agents: true }
       fallback_on_refusal: true,
       max_refusal_fallbacks: 2,
       always_maximize_agents: true,
+      default_effort: "default",
     });
     const directed = applyRoutingPromptDirectives(prompt, enabled);
     expect(directed).toContain(
@@ -1012,5 +1013,96 @@ behavior: { max_refusal_fallbacks: 4 }
     expect(isRefusalFailure({ details: { stopReason: "refusal" } })).toBe(true);
     expect(isRefusalFailure({ code: "content_filter" })).toBe(true);
     expect(isRefusalFailure({ code: "ECONNREFUSED", message: "Connection refused" })).toBe(false);
+  });
+
+  it("maps default effort across providers, clamps unsupported levels, and preserves explicit overrides", () => {
+    const providers: ReadonlyArray<ServerProvider> = [
+      snapshot("codex", "codex", {
+        models: [
+          {
+            slug: "gpt-6.2-astra",
+            name: "GPT-6.2 Astra",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning effort",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra high" },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      snapshot("antigravity", "antigravity", {
+        models: [
+          {
+            slug: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "thought_level",
+                  label: "Thought level",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra high" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      snapshot("claudeAgent", "claudeAgent"),
+    ];
+
+    const codexSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-astra" };
+    expect(applyDefaultEffortOption(codexSelection, providers, "default")).toBe(codexSelection);
+    expect(applyDefaultEffortOption(codexSelection, providers, "high")).toEqual({
+      ...codexSelection,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    // Clamps "max" to highest supported value ("xhigh") on Antigravity.
+    const agSelection = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-4-neon",
+    };
+    expect(applyDefaultEffortOption(agSelection, providers, "max")).toEqual({
+      ...agSelection,
+      options: [{ id: "thought_level", value: "xhigh" }],
+    });
+
+    // Preserves explicit caller effort option.
+    const explicit = {
+      ...codexSelection,
+      options: [{ id: "reasoningEffort", value: "low" }],
+    };
+    expect(applyDefaultEffortOption(explicit, providers, "max")).toBe(explicit);
+
+    // Falls back to driver default option id when catalog descriptors are absent.
+    const claudeSelection = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-5",
+    };
+    expect(applyDefaultEffortOption(claudeSelection, providers, "xhigh")).toEqual({
+      ...claudeSelection,
+      options: [{ id: "effort", value: "xhigh" }],
+    });
   });
 });

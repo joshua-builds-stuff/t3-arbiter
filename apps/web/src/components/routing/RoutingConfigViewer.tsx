@@ -2,7 +2,9 @@ import {
   AuthSettingsWriteScope,
   type EnvironmentId,
   type RoutingBehaviorConfig,
+  type RoutingBehaviorUpdateRequest,
   type RoutingConfigResponse,
+  type RoutingDefaultEffort,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT, useLocale, useMessages } from "gt-react";
@@ -14,6 +16,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { resolveHour12 } from "../../timestampFormat";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Skeleton } from "../ui/skeleton";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
@@ -33,7 +36,7 @@ type ReloadStatus =
   | { readonly phase: "reloading" }
   | { readonly phase: "done"; readonly ok: boolean; readonly message: string };
 
-type BehaviorToggleKey = "fallbackOnRefusal" | "alwaysMaximizeAgents";
+type BehaviorControlKey = "fallbackOnRefusal" | "alwaysMaximizeAgents" | "defaultEffort";
 
 /**
  * The behavior a successful update returned, kept until the refreshed config arrives so the
@@ -95,7 +98,68 @@ function BehaviorToggleRow(props: {
   );
 }
 
-/** Behavior switches stored in `routing.yaml`; each toggle writes through immediately. */
+function BehaviorEffortRow(props: {
+  value: RoutingDefaultEffort;
+  disabled: boolean;
+  busy: boolean;
+  onValueChange: (value: RoutingDefaultEffort) => void;
+}) {
+  const gt = useGT();
+  const descriptionId = useId();
+  const options: ReadonlyArray<{ readonly value: RoutingDefaultEffort; readonly label: string }> = [
+    { value: "default", label: gt`Model default` },
+    { value: "low", label: gt`Low` },
+    { value: "medium", label: gt`Medium` },
+    { value: "high", label: gt`High` },
+    { value: "xhigh", label: gt`Extra high` },
+    { value: "max", label: gt`Max` },
+  ];
+  const currentLabel =
+    options.find((option) => option.value === props.value)?.label ?? gt`Model default`;
+
+  return (
+    <div className="flex items-start justify-between gap-4 border-b px-4 py-3 last:border-b-0">
+      <div className="min-w-0 space-y-1">
+        <span className="block text-sm font-medium">
+          <T>Default effort for all agents</T>
+        </span>
+        <span id={descriptionId} className="block text-xs leading-relaxed text-muted-foreground">
+          <T>
+            Sets the default reasoning effort applied to all agents when no per-turn effort is
+            specified. Models clamp to their closest supported level.
+          </T>
+        </span>
+      </div>
+      <div className="w-36 shrink-0">
+        <Select
+          value={props.value}
+          disabled={props.disabled}
+          onValueChange={(nextValue) => {
+            if (nextValue) props.onValueChange(nextValue as RoutingDefaultEffort);
+          }}
+        >
+          <SelectTrigger
+            size="compact"
+            aria-busy={props.busy}
+            aria-label={gt`Default effort for all agents`}
+            aria-describedby={descriptionId}
+          >
+            <SelectValue>{currentLabel}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {options.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      </div>
+    </div>
+  );
+}
+
+/** Behavior settings stored in `routing.yaml`; each change writes through immediately. */
 function RoutingBehaviorSection(props: {
   environmentId: EnvironmentId;
   data: RoutingConfigResponse;
@@ -104,20 +168,20 @@ function RoutingBehaviorSection(props: {
 }) {
   const gt = useGT();
   const errorMessage = useErrorMessage();
-  const [pendingKey, setPendingKey] = useState<BehaviorToggleKey | null>(null);
+  const [pendingKey, setPendingKey] = useState<BehaviorControlKey | null>(null);
   const [override, setOverride] = useState<BehaviorOverride | null>(null);
   const behavior =
     override !== null && override.fromEpoch === props.data.configEpoch
       ? override.behavior
       : props.data.behavior;
 
-  const update = async (key: BehaviorToggleKey, value: boolean) => {
+  const update = async (key: BehaviorControlKey, patch: RoutingBehaviorUpdateRequest) => {
     if (!props.canWrite || pendingKey !== null) return;
     const environmentId = props.environmentId;
     const fromEpoch = props.data.configEpoch;
     setPendingKey(key);
     try {
-      const result = await requestUpdateRoutingBehavior(environmentId, { [key]: value });
+      const result = await requestUpdateRoutingBehavior(environmentId, patch);
       if (result.ok) {
         setOverride({ fromEpoch, behavior: result.behavior });
         toastManager.add({ type: "success", title: gt`Routing behavior updated` });
@@ -161,7 +225,9 @@ function RoutingBehaviorSection(props: {
         checked={behavior.fallbackOnRefusal}
         disabled={disabled}
         busy={pendingKey === "fallbackOnRefusal"}
-        onCheckedChange={(checked) => void update("fallbackOnRefusal", checked)}
+        onCheckedChange={(checked) =>
+          void update("fallbackOnRefusal", { fallbackOnRefusal: checked })
+        }
       />
       <BehaviorToggleRow
         title={gt`Always deploy max agents`}
@@ -169,7 +235,15 @@ function RoutingBehaviorSection(props: {
         checked={behavior.alwaysMaximizeAgents}
         disabled={disabled}
         busy={pendingKey === "alwaysMaximizeAgents"}
-        onCheckedChange={(checked) => void update("alwaysMaximizeAgents", checked)}
+        onCheckedChange={(checked) =>
+          void update("alwaysMaximizeAgents", { alwaysMaximizeAgents: checked })
+        }
+      />
+      <BehaviorEffortRow
+        value={behavior.defaultEffort}
+        disabled={disabled}
+        busy={pendingKey === "defaultEffort"}
+        onValueChange={(defaultEffort) => void update("defaultEffort", { defaultEffort })}
       />
     </section>
   );

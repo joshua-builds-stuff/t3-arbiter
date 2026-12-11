@@ -857,22 +857,46 @@ const make = Effect.gen(function* () {
           cause,
         });
 
+      const withDefaultEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
+        if (Option.isNone(routing)) return selection;
+        return yield* routing.value.applyDefaultEffort(selection);
+      });
+
       switch (command.type) {
         case "thread.model-selection.set":
         case "queued-run.edit":
-        case "delegated_task.request":
-        case "delegated_task.remote.request":
         case "provider.switch":
           if (command.modelSelection?.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
             return yield* reject(
               "Arbiter routing is only available when creating a thread or dispatching a message. Select a concrete provider and model.",
             );
           }
-          return command;
+          return { command, routed: false };
+        case "delegated_task.request":
+        case "delegated_task.remote.request": {
+          if (command.modelSelection.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
+            return yield* reject(
+              "Arbiter routing is only available when creating a thread or dispatching a message. Select a concrete provider and model.",
+            );
+          }
+          const modelSelection = yield* withDefaultEffort(command.modelSelection);
+          return {
+            command:
+              modelSelection === command.modelSelection ? command : { ...command, modelSelection },
+            routed: false,
+          };
+        }
         case "thread.create":
         case "message.dispatch": {
           const selection = command.modelSelection;
-          if (selection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) return command;
+          if (selection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) {
+            if (selection === undefined) return { command, routed: false };
+            const modelSelection = yield* withDefaultEffort(selection);
+            return {
+              command: modelSelection === selection ? command : { ...command, modelSelection },
+              routed: false,
+            };
+          }
           if (Option.isNone(routing)) return yield* reject("Arbiter routing is unavailable.");
 
           const stored = yield* routing.value
@@ -900,30 +924,35 @@ const make = Effect.gen(function* () {
               .pipe(Effect.mapError(reject));
             return target.modelSelection;
           });
-          const modelSelection = yield* resolveSelection;
+          const modelSelection = yield* withDefaultEffort(yield* resolveSelection);
           if (command.type === "message.dispatch") {
             const text = yield* routing.value.applyPromptDirectives(command.text);
-            return { ...command, modelSelection, text };
+            return { command: { ...command, modelSelection, text }, routed: true };
           }
-          if (command.initialMessage === undefined) return { ...command, modelSelection };
+          if (command.initialMessage === undefined) {
+            return { command: { ...command, modelSelection }, routed: true };
+          }
           const text = yield* routing.value.applyPromptDirectives(command.initialMessage.text);
           return {
-            ...command,
-            modelSelection,
-            initialMessage: { ...command.initialMessage, text },
+            command: {
+              ...command,
+              modelSelection,
+              initialMessage: { ...command.initialMessage, text },
+            },
+            routed: true,
           };
         }
         default:
-          return command;
+          return { command, routed: false };
       }
     },
   );
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
     resolveDispatchTarget(command).pipe(
-      Effect.flatMap((resolved) =>
+      Effect.flatMap(({ command: resolved, routed }) =>
         ensureCommandTranscripts(resolved).pipe(
-          Effect.andThen(assertDispatchTargetEnabled(resolved, resolved !== command)),
+          Effect.andThen(assertDispatchTargetEnabled(resolved, routed)),
           Effect.andThen(orchestrator.dispatch(resolved)),
         ),
       ),

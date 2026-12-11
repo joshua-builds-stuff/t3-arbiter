@@ -127,10 +127,21 @@ export const RoutingOverviewResponse = Schema.Struct({
 });
 export type RoutingOverviewResponse = typeof RoutingOverviewResponse.Type;
 
+export const RoutingDefaultEffort = Schema.Literals([
+  "default",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+export type RoutingDefaultEffort = typeof RoutingDefaultEffort.Type;
+
 export const RoutingBehaviorConfig = Schema.Struct({
   fallbackOnRefusal: Schema.Boolean,
   maxRefusalFallbacks: NonNegativeInt,
   alwaysMaximizeAgents: Schema.Boolean,
+  defaultEffort: RoutingDefaultEffort,
 });
 export type RoutingBehaviorConfig = typeof RoutingBehaviorConfig.Type;
 
@@ -149,6 +160,7 @@ export const RoutingBehaviorUpdateRequest = Schema.Struct({
   fallbackOnRefusal: Schema.optionalKey(Schema.Boolean),
   maxRefusalFallbacks: Schema.optionalKey(NonNegativeInt),
   alwaysMaximizeAgents: Schema.optionalKey(Schema.Boolean),
+  defaultEffort: Schema.optionalKey(RoutingDefaultEffort),
 });
 export type RoutingBehaviorUpdateRequest = typeof RoutingBehaviorUpdateRequest.Type;
 

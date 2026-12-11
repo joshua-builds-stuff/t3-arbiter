@@ -1027,19 +1027,25 @@ it.live(
       const before = yield* request("/api/routing/config", "GET", "writer");
       expect(before.status).toBe(200);
       expect(yield* Effect.promise(() => before.json())).toMatchObject({
-        behavior: { fallbackOnRefusal: true, maxRefusalFallbacks: 2, alwaysMaximizeAgents: false },
+        behavior: {
+          fallbackOnRefusal: true,
+          maxRefusalFallbacks: 2,
+          alwaysMaximizeAgents: false,
+          defaultEffort: "default",
+        },
       });
       const updated = yield* request(
         "/api/routing/behavior",
         "POST",
         "writer",
-        '{"maxRefusalFallbacks":9,"fallbackOnRefusal":false,"alwaysMaximizeAgents":true}',
+        '{"maxRefusalFallbacks":9,"fallbackOnRefusal":false,"alwaysMaximizeAgents":true,"defaultEffort":"high"}',
       );
       expect(updated.status).toBe(200);
       const behavior = {
         fallbackOnRefusal: false,
         maxRefusalFallbacks: 3,
         alwaysMaximizeAgents: true,
+        defaultEffort: "high",
       };
       expect(yield* Effect.promise(() => updated.json())).toMatchObject({
         ok: true,

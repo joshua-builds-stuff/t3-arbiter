@@ -5,6 +5,7 @@ import {
   RunId,
   ThreadId,
   isProviderAvailable,
+  type ModelSelection,
   type ProjectId,
   type RoutingAliasesResponse,
   type RoutingAutoconfigureRequest,
@@ -39,7 +40,7 @@ import { fetchArtificialAnalysisLeaderboard, generateRoutingConfig } from "./aut
 import { makeClaudeClassifier, type Stage2Classifier } from "./claudeClassifier.ts";
 import { parseRoutingConfigYaml, redactRoutingYaml, updateRoutingBehaviorYaml } from "./config.ts";
 import { CooldownStore } from "./cooldown.ts";
-import { applyRoutingPromptDirectives } from "./directives.ts";
+import { applyDefaultEffortOption, applyRoutingPromptDirectives } from "./directives.ts";
 import {
   listRoutingAliases,
   makeProviderAvailabilityChecker,
@@ -272,6 +273,15 @@ const make = Effect.fn("RoutingService.make")(function* (
   const applyPromptDirectives = (text: string) =>
     Effect.map(config.current, ({ config }) => applyRoutingPromptDirectives(text, config));
 
+  const applyDefaultEffort = Effect.fn("RoutingService.applyDefaultEffort")(function* (
+    selection: ModelSelection,
+  ) {
+    const { config: active } = yield* config.current;
+    if (active.behavior.default_effort === "default") return selection;
+    const liveProviders = yield* providers.getProviders;
+    return applyDefaultEffortOption(selection, liveProviders, active.behavior.default_effort);
+  });
+
   const listAliases = Effect.fn("RoutingService.listAliases")(
     function* (): Effect.fn.Return<RoutingAliasesResponse> {
       const { config: active, configEpoch } = yield* config.current;
@@ -480,6 +490,7 @@ const make = Effect.fn("RoutingService.make")(function* (
     resolveForCommand,
     resolveCrossProviderFallbackForCommand,
     applyPromptDirectives,
+    applyDefaultEffort,
     getStoredDecision: store.getDecision,
     listAliases,
     getOverview,

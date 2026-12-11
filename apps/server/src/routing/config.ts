@@ -60,6 +60,9 @@ export function updateRoutingBehaviorYaml(rawYaml: string, patch: RoutingBehavio
   if (patch.alwaysMaximizeAgents !== undefined) {
     doc.setIn(["behavior", "always_maximize_agents"], patch.alwaysMaximizeAgents);
   }
+  if (patch.defaultEffort !== undefined) {
+    doc.setIn(["behavior", "default_effort"], patch.defaultEffort);
+  }
   return doc.toString();
 }
 

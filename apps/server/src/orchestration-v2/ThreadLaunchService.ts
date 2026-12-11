@@ -1563,6 +1563,9 @@ const make = Effect.gen(function* () {
           effectiveModelSelection = selection;
         }
       }
+      if (Option.isSome(routing) && Option.isNone(launchReceipt)) {
+        effectiveModelSelection = yield* routing.value.applyDefaultEffort(effectiveModelSelection);
+      }
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
