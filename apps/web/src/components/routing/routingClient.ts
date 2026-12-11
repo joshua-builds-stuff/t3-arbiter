@@ -11,6 +11,7 @@ import {
   type RoutingConfigResponse,
   type RoutingOverviewResponse,
   type RoutingReloadResponse,
+  type RoutingUsageResponse,
   type RoutingWindow,
   type ThreadId,
   type ThreadRoutingResponse,
@@ -87,6 +88,24 @@ const getRoutingConfig = (environmentId: EnvironmentId) =>
     request: ({ client, headers }) => client.getConfig({ headers }),
   });
 
+const getRoutingUsage = (environmentId: EnvironmentId) =>
+  routingRequest(environmentId, {
+    method: "GET",
+    url: (urls) => urls.getUsage(),
+    request: ({ client, headers }) => client.getUsage({ headers }),
+  });
+
+const refreshRoutingUsageRequest = (environmentId: EnvironmentId) =>
+  routingRequest(
+    environmentId,
+    {
+      method: "POST",
+      url: (urls) => urls.refreshUsage(),
+      request: ({ client, headers }) => client.refreshUsage({ headers }),
+    },
+    30_000,
+  );
+
 const reloadRoutingConfig = (environmentId: EnvironmentId) =>
   routingRequest(environmentId, {
     method: "POST",
@@ -146,6 +165,12 @@ export function requestAutoconfigureRouting(
   return runRoutingRequest(autoconfigureRouting(environmentId, payload));
 }
 
+export function requestRefreshRoutingUsage(
+  environmentId: EnvironmentId,
+): Promise<RoutingUsageResponse> {
+  return runRoutingRequest(refreshRoutingUsageRequest(environmentId));
+}
+
 const ROUTING_ATOM_IDLE_TTL_MS = 5 * 60_000;
 const KEY_SEPARATOR = "\u0000";
 
@@ -190,6 +215,16 @@ const routingConfigAtom = Atom.family((environmentId: EnvironmentId) =>
     ),
 );
 
+const routingUsageAtom = Atom.family((environmentId: EnvironmentId) =>
+  connectionAtomRuntime
+    .atom(getRoutingUsage(environmentId))
+    .pipe(
+      Atom.swr({ staleTime: 30_000, revalidateOnMount: true }),
+      Atom.setIdleTTL(ROUTING_ATOM_IDLE_TTL_MS),
+      Atom.withLabel(`routing-usage:${environmentId}`),
+    ),
+);
+
 const EMPTY_ALIASES_ATOM = Atom.make(AsyncResult.success<RoutingAliasesResponse | null>(null)).pipe(
   Atom.keepAlive,
   Atom.withLabel("routing-aliases:none"),
@@ -203,6 +238,10 @@ const EMPTY_OVERVIEW_ATOM = Atom.make(
 const EMPTY_CONFIG_ATOM = Atom.make(AsyncResult.success<RoutingConfigResponse | null>(null)).pipe(
   Atom.keepAlive,
   Atom.withLabel("routing-config:none"),
+);
+const EMPTY_USAGE_ATOM = Atom.make(AsyncResult.success<RoutingUsageResponse | null>(null)).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("routing-usage:none"),
 );
 
 function threadRoutingKey(environmentId: EnvironmentId, threadId: ThreadId): string {
@@ -303,6 +342,22 @@ export function useRoutingConfig(
 
 export function refreshRoutingConfig(environmentId: EnvironmentId): void {
   appAtomRegistry.refresh(routingConfigAtom(environmentId));
+}
+
+export function useRoutingUsage(
+  environmentId: EnvironmentId | null,
+  fallbackError: string,
+): RoutingQueryState<RoutingUsageResponse> & { readonly canRead: boolean } {
+  const canRead = useEnvironmentScope(environmentId, AuthDiagnosticsReadScope);
+  const state = useRoutingQuery<RoutingUsageResponse>(
+    canRead && environmentId !== null ? routingUsageAtom(environmentId) : EMPTY_USAGE_ATOM,
+    fallbackError,
+  );
+  return { ...state, canRead };
+}
+
+export function refreshRoutingUsage(environmentId: EnvironmentId): void {
+  appAtomRegistry.refresh(routingUsageAtom(environmentId));
 }
 
 /** After a reload the aliases (and so the picker) may have changed. */

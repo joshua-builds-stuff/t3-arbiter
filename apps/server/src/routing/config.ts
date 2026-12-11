@@ -63,6 +63,15 @@ export function updateRoutingBehaviorYaml(rawYaml: string, patch: RoutingBehavio
   if (patch.defaultEffort !== undefined) {
     doc.setIn(["behavior", "default_effort"], patch.defaultEffort);
   }
+  if (patch.balanceUsage !== undefined) {
+    doc.setIn(["behavior", "balance_usage"], patch.balanceUsage);
+  }
+  if (patch.balanceUsageDeltaPercent !== undefined) {
+    doc.setIn(
+      ["behavior", "balance_usage_delta_percent"],
+      Math.min(50, Math.max(1, Math.round(patch.balanceUsageDeltaPercent))),
+    );
+  }
   return doc.toString();
 }
 

@@ -22,9 +22,11 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { RoutingConfigViewer } from "./RoutingConfigViewer";
 import { RoutingKpiStrip } from "./RoutingKpiStrip";
 import { RoutingSankey } from "./RoutingSankey";
+import { RoutingUsageMonitorCard } from "./RoutingUsageMonitorCard";
 import {
   refreshRoutingConfig,
   refreshRoutingOverview,
+  refreshRoutingUsage,
   useRoutingConfig,
   useRoutingOverview,
 } from "./routingClient";
@@ -60,8 +62,13 @@ export function RoutingOverviewPage() {
 
   const refresh = () => {
     if (environmentId === null) return;
-    if (view === "overview") refreshRoutingOverview(environmentId, routingWindow);
-    else refreshRoutingConfig(environmentId);
+    if (view === "overview") {
+      refreshRoutingOverview(environmentId, routingWindow);
+      refreshRoutingUsage(environmentId);
+    } else {
+      refreshRoutingConfig(environmentId);
+      refreshRoutingUsage(environmentId);
+    }
   };
   const windowLabel = (option: RoutingWindow) => {
     switch (option) {
@@ -179,6 +186,7 @@ export function RoutingOverviewPage() {
                   </Alert>
                 ) : null}
                 <RoutingKpiStrip kpis={overview.data.kpis} />
+                <RoutingUsageMonitorCard environmentId={environmentId} />
                 <section aria-labelledby="routing-flow-heading" className="flex flex-col gap-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <h2 id="routing-flow-heading" className="text-sm font-medium">

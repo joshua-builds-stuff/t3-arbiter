@@ -982,6 +982,8 @@ behavior: { always_maximize_agents: true }
       max_refusal_fallbacks: 2,
       always_maximize_agents: true,
       default_effort: "default",
+      balance_usage: false,
+      balance_usage_delta_percent: 5,
     });
     const directed = applyRoutingPromptDirectives(prompt, enabled);
     expect(directed).toContain(

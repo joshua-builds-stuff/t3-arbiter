@@ -430,14 +430,14 @@ export const TelemetryReactorLayer = Layer.effectDiscard(
             ? Effect.void
             : Effect.sync(() => cooldowns.recordUsageLimit(cooldown)),
         ),
-        Effect.tap(() =>
-          Effect.sync(() => {
-            const { event } = stored;
-            if (event.type === "run.updated" && isTerminalRunStatus(event.payload.status)) {
-              refusalStates.delete(event.payload.id);
-            }
-          }),
-        ),
+        Effect.tap(() => {
+          const { event } = stored;
+          if (event.type === "run.updated" && isTerminalRunStatus(event.payload.status)) {
+            refusalStates.delete(event.payload.id);
+            return routing.notifyTurnCompleted();
+          }
+          return Effect.void;
+        }),
         Effect.andThen(routing.notifyCursor(stored.sequence)),
       );
 

@@ -16,6 +16,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { resolveHour12 } from "../../timestampFormat";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Skeleton } from "../ui/skeleton";
 import { Switch } from "../ui/switch";
@@ -24,19 +25,26 @@ import { toastManager } from "../ui/toast";
 import {
   refreshRoutingAliases,
   refreshRoutingConfig,
+  refreshRoutingUsage,
   requestAutoconfigureRouting,
   requestReloadRoutingConfig,
   requestUpdateRoutingBehavior,
   useRoutingConfig,
 } from "./routingClient";
 import { formatRoutingTime } from "./routingFormat";
+import { RoutingUsageMonitorCard } from "./RoutingUsageMonitorCard";
 
 type ReloadStatus =
   | { readonly phase: "idle" }
   | { readonly phase: "reloading" }
   | { readonly phase: "done"; readonly ok: boolean; readonly message: string };
 
-type BehaviorControlKey = "fallbackOnRefusal" | "alwaysMaximizeAgents" | "defaultEffort";
+type BehaviorControlKey =
+  | "fallbackOnRefusal"
+  | "alwaysMaximizeAgents"
+  | "defaultEffort"
+  | "balanceUsage"
+  | "balanceUsageDeltaPercent";
 
 /**
  * The behavior a successful update returned, kept until the refreshed config arrives so the
@@ -66,6 +74,7 @@ function refreshAfterRoutingWrite(
 ): void {
   refreshRoutingConfig(environmentId);
   refreshRoutingAliases(environmentId);
+  refreshRoutingUsage(environmentId);
   onChanged?.();
 }
 
@@ -159,6 +168,72 @@ function BehaviorEffortRow(props: {
   );
 }
 
+function BehaviorUsageDeltaRow(props: {
+  value: number;
+  enabled: boolean;
+  disabled: boolean;
+  busy: boolean;
+  onValueCommit: (value: number) => void;
+}) {
+  const gt = useGT();
+  const descriptionId = useId();
+  const [draft, setDraft] = useState<string | null>(null);
+  const displayValue = draft ?? String(props.value);
+
+  const commit = () => {
+    if (draft === null) return;
+    const parsed = Number.parseInt(draft.trim(), 10);
+    setDraft(null);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.min(50, Math.max(1, parsed));
+    if (clamped !== props.value) {
+      props.onValueCommit(clamped);
+    }
+  };
+
+  return (
+    <div className="flex items-start justify-between gap-4 border-b px-4 py-3 last:border-b-0">
+      <div className="min-w-0 space-y-1">
+        <span className="block text-sm font-medium">
+          <T>Usage balance delta</T>
+        </span>
+        <span id={descriptionId} className="block text-xs leading-relaxed text-muted-foreground">
+          <T>
+            Minimum remaining-quota gap required before shifting to an eligible fallback model
+            (1–50%). For example, with a 5% delta, if the primary has 80% left and a fallback has
+            90% left, Arbiter routes to the fallback until they are within 5%.
+          </T>
+        </span>
+      </div>
+      <div className="flex w-28 shrink-0 items-center gap-1.5">
+        <Input
+          type="number"
+          size="compact"
+          font="mono"
+          min={1}
+          max={50}
+          step={1}
+          value={displayValue}
+          disabled={props.disabled || !props.enabled}
+          aria-busy={props.busy}
+          aria-label={gt`Usage balance delta percentage`}
+          aria-describedby={descriptionId}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              setDraft(null);
+            }
+          }}
+        />
+        <span className="text-xs font-medium text-muted-foreground">%</span>
+      </div>
+    </div>
+  );
+}
+
 /** Behavior settings stored in `routing.yaml`; each change writes through immediately. */
 function RoutingBehaviorSection(props: {
   environmentId: EnvironmentId;
@@ -237,6 +312,23 @@ function RoutingBehaviorSection(props: {
         busy={pendingKey === "alwaysMaximizeAgents"}
         onCheckedChange={(checked) =>
           void update("alwaysMaximizeAgents", { alwaysMaximizeAgents: checked })
+        }
+      />
+      <BehaviorToggleRow
+        title={gt`Balance usage across models`}
+        description={gt`Monitor live subscription quotas and shift auto-routed turns to an eligible fallback model when it has more remaining capacity than the primary model by at least the configured delta.`}
+        checked={behavior.balanceUsage}
+        disabled={disabled}
+        busy={pendingKey === "balanceUsage"}
+        onCheckedChange={(checked) => void update("balanceUsage", { balanceUsage: checked })}
+      />
+      <BehaviorUsageDeltaRow
+        value={behavior.balanceUsageDeltaPercent}
+        enabled={behavior.balanceUsage}
+        disabled={disabled}
+        busy={pendingKey === "balanceUsageDeltaPercent"}
+        onValueCommit={(balanceUsageDeltaPercent) =>
+          void update("balanceUsageDeltaPercent", { balanceUsageDeltaPercent })
         }
       />
       <BehaviorEffortRow
@@ -450,6 +542,7 @@ export function RoutingConfigViewer(props: {
             canWrite={canReload}
             onChanged={props.onReloaded}
           />
+          <RoutingUsageMonitorCard environmentId={props.environmentId} />
           <RoutingAutoconfigureSection
             environmentId={props.environmentId}
             canWrite={canReload}

@@ -15,6 +15,7 @@ import {
   type RoutingConfigResponse,
   type RoutingOverviewResponse,
   type RoutingReloadResponse,
+  type RoutingUsageResponse,
   type RoutingWindow,
   type ThreadRoutingResponse,
 } from "@t3tools/contracts";
@@ -22,10 +23,13 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -50,6 +54,12 @@ import {
 import type { RoutingAttachmentHint } from "./heuristics.ts";
 import { RoutingConfigError, toRoutingBehaviorConfig } from "./schema.ts";
 import { RoutingStore, type RoutingDecision } from "./store.ts";
+import {
+  buildRoutingUsageSummary,
+  makeCandidateUsageReader,
+  ROUTING_USAGE_POLL_INTERVAL_MS,
+  ROUTING_USAGE_POST_TURN_DEBOUNCE_MS,
+} from "./usageMonitor.ts";
 import { RoutingConfigStore } from "./watcher.ts";
 
 interface CommandRoutingInput {
@@ -102,6 +112,45 @@ const make = Effect.fn("RoutingService.make")(function* (
   const classifierContext =
     yield* Effect.context<Effect.Services<ReturnType<typeof makeClaudeClassifier>>>();
   const cursor = yield* SubscriptionRef.make(0);
+  const lastUsagePollAtRef = yield* Ref.make(0);
+
+  const pollProviderUsage = Effect.fn("RoutingService.pollProviderUsage")(function* (options?: {
+    readonly fresh?: boolean;
+  }) {
+    yield* providers.refreshUsageLimits(undefined, options).pipe(Effect.ignore());
+    const now = yield* Clock.currentTimeMillis;
+    yield* Ref.set(lastUsagePollAtRef, now);
+  });
+
+  // Periodic background usage monitor: warms ProviderRegistry quota windows once shortly after
+  // boot and polls every 2 minutes whenever usage-balanced routing is enabled, without blocking
+  // route resolution on network probes.
+  yield* Effect.sleep(Duration.seconds(5)).pipe(
+    Effect.andThen(pollProviderUsage()),
+    Effect.andThen(
+      Effect.gen(function* () {
+        const { config: active } = yield* config.current;
+        if (active.behavior.balance_usage) {
+          yield* pollProviderUsage();
+        }
+      }).pipe(Effect.repeat(Schedule.spaced(Duration.millis(ROUTING_USAGE_POLL_INTERVAL_MS)))),
+    ),
+    Effect.ignore(),
+    Effect.forkIn(scope),
+  );
+
+  const notifyTurnCompleted = Effect.fn("RoutingService.notifyTurnCompleted")(function* () {
+    const { config: active } = yield* config.current;
+    if (!active.behavior.balance_usage) return;
+    const now = yield* Clock.currentTimeMillis;
+    const shouldRefresh = yield* Ref.modify(lastUsagePollAtRef, (last) =>
+      now - last >= ROUTING_USAGE_POST_TURN_DEBOUNCE_MS ? [true, now] : [false, last],
+    );
+    if (!shouldRefresh) return;
+    yield* providers
+      .refreshUsageLimits(undefined, { fresh: false })
+      .pipe(Effect.ignore(), Effect.forkIn(scope));
+  });
 
   const decide = Effect.fn("RoutingService.decide")(function* (
     commandId: string,
@@ -162,6 +211,7 @@ const make = Effect.fn("RoutingService.make")(function* (
           projectId: input.projectId,
         }),
         cooldowns,
+        usageReader: makeCandidateUsageReader(liveProviders),
         stage2,
       },
     );
@@ -376,6 +426,9 @@ const make = Effect.fn("RoutingService.make")(function* (
           yield* saveYaml(contents);
         }).pipe(Effect.result);
         const snapshot = yield* getConfigSnapshot();
+        if (updated._tag === "Success" && patch.balanceUsage === true) {
+          yield* pollProviderUsage().pipe(Effect.forkIn(scope));
+        }
         return {
           ok: updated._tag === "Success",
           configEpoch: snapshot.configEpoch,
@@ -494,6 +547,30 @@ const make = Effect.fn("RoutingService.make")(function* (
     } satisfies ThreadRoutingResponse;
   });
 
+  const getUsage = Effect.fn("RoutingService.getUsage")(
+    function* (): Effect.fn.Return<RoutingUsageResponse> {
+      const { config: active } = yield* config.current;
+      const liveProviders = yield* providers.getProviders;
+      const liveSettings = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+      const now = yield* Clock.currentTimeMillis;
+      return buildRoutingUsageSummary({
+        config: active,
+        providers: liveProviders,
+        settings: liveSettings,
+        cooldowns,
+        now,
+        monitorActive: active.behavior.balance_usage,
+      });
+    },
+  );
+
+  const refreshUsage = Effect.fn("RoutingService.refreshUsage")(
+    function* (): Effect.fn.Return<RoutingUsageResponse> {
+      yield* pollProviderUsage({ fresh: true });
+      return yield* getUsage();
+    },
+  );
+
   return {
     resolveForCommand,
     resolveCrossProviderFallbackForCommand,
@@ -504,12 +581,15 @@ const make = Effect.fn("RoutingService.make")(function* (
     listAliases,
     getOverview,
     getConfigSnapshot,
+    getUsage,
+    refreshUsage,
     reloadConfig,
     updateBehavior,
     autoconfigureConfig,
     getThreadRouting,
     awaitCursor,
     notifyCursor,
+    notifyTurnCompleted,
   };
 });
 

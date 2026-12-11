@@ -134,6 +134,8 @@ const behaviorDefaults = {
   max_refusal_fallbacks: 2,
   always_maximize_agents: false,
   default_effort: "default" as const,
+  balance_usage: false,
+  balance_usage_delta_percent: 5,
 };
 
 const RoutingBehaviorSchema = Schema.Struct({
@@ -148,6 +150,12 @@ const RoutingBehaviorSchema = Schema.Struct({
   ),
   default_effort: RoutingDefaultEffort.pipe(
     Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.default_effort)),
+  ),
+  balance_usage: Schema.Boolean.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.balance_usage)),
+  ),
+  balance_usage_delta_percent: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(behaviorDefaults.balance_usage_delta_percent)),
   ),
 });
 
@@ -170,6 +178,8 @@ export function toRoutingBehaviorConfig(config: RoutingConfig): RoutingBehaviorC
     maxRefusalFallbacks: config.behavior.max_refusal_fallbacks,
     alwaysMaximizeAgents: config.behavior.always_maximize_agents,
     defaultEffort: config.behavior.default_effort,
+    balanceUsage: config.behavior.balance_usage,
+    balanceUsageDeltaPercent: config.behavior.balance_usage_delta_percent,
   };
 }
 

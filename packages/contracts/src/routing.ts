@@ -142,6 +142,8 @@ export const RoutingBehaviorConfig = Schema.Struct({
   maxRefusalFallbacks: NonNegativeInt,
   alwaysMaximizeAgents: Schema.Boolean,
   defaultEffort: RoutingDefaultEffort,
+  balanceUsage: Schema.Boolean,
+  balanceUsageDeltaPercent: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })),
 });
 export type RoutingBehaviorConfig = typeof RoutingBehaviorConfig.Type;
 
@@ -161,6 +163,10 @@ export const RoutingBehaviorUpdateRequest = Schema.Struct({
   maxRefusalFallbacks: Schema.optionalKey(NonNegativeInt),
   alwaysMaximizeAgents: Schema.optionalKey(Schema.Boolean),
   defaultEffort: Schema.optionalKey(RoutingDefaultEffort),
+  balanceUsage: Schema.optionalKey(Schema.Boolean),
+  balanceUsageDeltaPercent: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })),
+  ),
 });
 export type RoutingBehaviorUpdateRequest = typeof RoutingBehaviorUpdateRequest.Type;
 
@@ -206,3 +212,61 @@ export const RoutingThreadParams = Schema.Struct({
   threadId: ThreadId,
 });
 export type RoutingThreadParams = typeof RoutingThreadParams.Type;
+
+export const RoutingUsageWindowSummary = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["session", "weekly", "monthly", "other"]),
+  label: Schema.String,
+  usedPercent: Schema.Number,
+  remainingPercent: Schema.Number,
+  resetsAt: Schema.NullOr(Schema.String),
+});
+export type RoutingUsageWindowSummary = typeof RoutingUsageWindowSummary.Type;
+
+export const RoutingProviderUsageStatus = Schema.Literals([
+  "ok",
+  "exhausted",
+  "cooling_down",
+  "unavailable",
+  "unmeasured",
+]);
+export type RoutingProviderUsageStatus = typeof RoutingProviderUsageStatus.Type;
+
+export const RoutingProviderModelUsage = Schema.Struct({
+  model: Schema.String,
+  remainingPercent: Schema.NullOr(Schema.Number),
+  usedPercent: Schema.NullOr(Schema.Number),
+  bindingWindowLabel: Schema.NullOr(Schema.String),
+  resetsAt: Schema.NullOr(Schema.String),
+  stale: Schema.Boolean,
+});
+export type RoutingProviderModelUsage = typeof RoutingProviderModelUsage.Type;
+
+export const RoutingProviderUsageSummary = Schema.Struct({
+  provider: Schema.String,
+  driver: Schema.String,
+  displayName: Schema.String,
+  billing: Schema.Literals(["subscription", "metered"]),
+  available: Schema.Boolean,
+  status: RoutingProviderUsageStatus,
+  remainingPercent: Schema.NullOr(Schema.Number),
+  usedPercent: Schema.NullOr(Schema.Number),
+  bindingWindowLabel: Schema.NullOr(Schema.String),
+  bindingWindowResetsAt: Schema.NullOr(Schema.String),
+  checkedAt: Schema.NullOr(Schema.String),
+  stale: Schema.Boolean,
+  cooldownUntil: Schema.NullOr(Schema.Number),
+  windows: Schema.Array(RoutingUsageWindowSummary),
+  models: Schema.Array(RoutingProviderModelUsage),
+});
+export type RoutingProviderUsageSummary = typeof RoutingProviderUsageSummary.Type;
+
+export const RoutingUsageResponse = Schema.Struct({
+  checkedAt: Schema.Number,
+  monitorActive: Schema.Boolean,
+  pollIntervalMs: NonNegativeInt,
+  balanceUsage: Schema.Boolean,
+  balanceUsageDeltaPercent: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })),
+  providers: Schema.Array(RoutingProviderUsageSummary),
+});
+export type RoutingUsageResponse = typeof RoutingUsageResponse.Type;

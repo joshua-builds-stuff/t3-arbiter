@@ -38,6 +38,7 @@ import {
   type RoutingResolution,
   type RoutingSkippedCandidate,
 } from "./schema.ts";
+import type { CandidateUsageReader, CandidateUsageReading } from "./usageMonitor.ts";
 
 export class UnknownRoutingAliasError extends Schema.TaggedError<UnknownRoutingAliasError>()(
   "UnknownRoutingAliasError",
@@ -80,6 +81,8 @@ export interface ResolveRouteDeps {
   readonly loaded: Pick<LoadedRoutingConfig, "config" | "configEpoch">;
   readonly availability: ProviderAvailabilityChecker;
   readonly cooldowns?: CooldownStoreImpl | undefined;
+  /** Optional live quota reader used when `behavior.balance_usage` is enabled. */
+  readonly usageReader?: CandidateUsageReader | undefined;
   /** Stage 2 runs only when provided (and enabled in config). */
   readonly stage2?: Stage2Classifier | undefined;
 }
@@ -243,10 +246,22 @@ export const resolveCrossProviderFallback = Effect.fn("routing.resolveCrossProvi
   },
 );
 
+interface UsageBalanceShift {
+  readonly from: ProviderCandidate;
+  readonly fromRemaining: number;
+  readonly to: ProviderCandidate;
+  readonly toRemaining: number;
+  readonly deltaPercent: number;
+}
+
+const formatPercent = (value: number) =>
+  Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
+
 function formatRationale(input: {
   readonly alias: string;
   readonly signals: Pick<ClassificationSignals, "domain" | "difficulty" | "capabilities" | "tags">;
   readonly skipped: readonly RoutingSkippedCandidate[];
+  readonly balanceShift?: UsageBalanceShift | null | undefined;
   readonly resolved: { readonly provider: string; readonly model: string } | null;
 }): string {
   let head: string;
@@ -265,10 +280,14 @@ function formatRationale(input: {
   }
   const reasons = [...new Set(input.skipped.map((skip) => `${skip.provider} ${skip.reason}`))];
   const fallback = reasons.length > 0 ? ` (fallback: ${reasons.join(", ")})` : "";
+  const balance =
+    input.balanceShift != null
+      ? ` (usage-balance: ${input.balanceShift.from.provider}/${input.balanceShift.from.model} ${formatPercent(input.balanceShift.fromRemaining)} left -> ${input.balanceShift.to.provider}/${input.balanceShift.to.model} ${formatPercent(input.balanceShift.toRemaining)} left, +${formatPercent(Math.round((input.balanceShift.toRemaining - input.balanceShift.fromRemaining) * 10) / 10)} >= ${input.balanceShift.deltaPercent}% delta)`
+      : "";
   const tail = input.resolved
     ? ` -> ${input.resolved.provider}/${input.resolved.model}`
     : " -> no available provider";
-  return `${head}${fallback}${tail}`;
+  return `${head}${fallback}${balance}${tail}`;
 }
 
 /** Availability from provider snapshots + project enablement (cooldowns are checked by the engine). */
@@ -422,25 +441,79 @@ export const resolveRoute = Effect.fn("routing.resolveRoute")(function* (
       : globalFallbacks;
   }
 
+  const deduped = dedupeCandidates(chain);
+  const checkCandidate = (candidate: ProviderCandidate) =>
+    deps.availability(candidate, now) ??
+    (deps.cooldowns?.isCoolingDown(candidate.provider, now, candidate.model)
+      ? ("rate-limited" as const)
+      : null);
+
   const skipped: RoutingSkippedCandidate[] = [];
+  let primaryIndex = -1;
   let resolved: ProviderCandidate | null = null;
-  for (const candidate of dedupeCandidates(chain)) {
-    const reason =
-      deps.availability(candidate, now) ??
-      (deps.cooldowns?.isCoolingDown(candidate.provider, now, candidate.model)
-        ? "rate-limited"
-        : null);
+  for (let index = 0; index < deduped.length; index += 1) {
+    const candidate = deduped[index]!;
+    const reason = checkCandidate(candidate);
     if (reason === null) {
       resolved = candidate;
+      primaryIndex = index;
       break;
     }
     skipped.push({ provider: candidate.provider, model: candidate.model, reason });
+  }
+
+  let balanceShift: UsageBalanceShift | null = null;
+  if (
+    resolved !== null &&
+    target.type === "auto" &&
+    config.behavior.balance_usage &&
+    deps.usageReader !== undefined
+  ) {
+    const primary = resolved;
+    const primaryUsage = deps.usageReader(primary, now);
+    if (primaryUsage !== null && !primaryUsage.stale) {
+      const sameTier = (candidate: ProviderCandidate) =>
+        primary.source === "global-fallback"
+          ? candidate.source === "global-fallback"
+          : candidate.source === "policy" || candidate.source === "policy-fallback";
+      const deltaPercent = config.behavior.balance_usage_delta_percent;
+      let bestCandidate: ProviderCandidate | null = null;
+      let bestUsage: CandidateUsageReading | null = null;
+
+      for (let index = primaryIndex + 1; index < deduped.length; index += 1) {
+        const candidate = deduped[index]!;
+        if (!sameTier(candidate)) continue;
+        if (checkCandidate(candidate) !== null) continue;
+        const usage = deps.usageReader(candidate, now);
+        if (usage === null || usage.stale) continue;
+        if (bestUsage === null || usage.remainingPercent > bestUsage.remainingPercent) {
+          bestCandidate = candidate;
+          bestUsage = usage;
+        }
+      }
+
+      if (
+        bestCandidate !== null &&
+        bestUsage !== null &&
+        bestUsage.remainingPercent - primaryUsage.remainingPercent >= deltaPercent
+      ) {
+        resolved = bestCandidate;
+        balanceShift = {
+          from: primary,
+          fromRemaining: primaryUsage.remainingPercent,
+          to: bestCandidate,
+          toRemaining: bestUsage.remainingPercent,
+          deltaPercent,
+        };
+      }
+    }
   }
 
   const rationale = formatRationale({
     alias,
     signals: classification.signals,
     skipped,
+    balanceShift,
     resolved,
   });
   if (resolved === null) {

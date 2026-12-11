@@ -71,6 +71,14 @@ export const layer = HttpApiBuilder.group(
         requireEnvironmentScope(AuthSettingsWriteScope).pipe(
           Effect.andThen(routing.reloadConfig()),
         ),
+      )
+      .handle("getUsage", () =>
+        requireEnvironmentScope(AuthDiagnosticsReadScope).pipe(Effect.andThen(routing.getUsage())),
+      )
+      .handle("refreshUsage", () =>
+        requireEnvironmentScope(AuthDiagnosticsReadScope).pipe(
+          Effect.andThen(routing.refreshUsage()),
+        ),
       );
   }),
 );

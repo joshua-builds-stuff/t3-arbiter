@@ -198,7 +198,10 @@ const harness = Effect.fnUntraced(function* (
   const base = yield* Layer.build(
     Layer.merge(
       testLayers,
-      Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(snapshots) }),
+      Layer.mock(ProviderRegistry)({
+        getProviders: Effect.succeed(snapshots),
+        refreshUsageLimits: () => Effect.void,
+      }),
     ),
   );
   const eventSink = Context.get(base, EventSinkV2);
@@ -1032,13 +1035,15 @@ it.live(
           maxRefusalFallbacks: 2,
           alwaysMaximizeAgents: false,
           defaultEffort: "default",
+          balanceUsage: false,
+          balanceUsageDeltaPercent: 5,
         },
       });
       const updated = yield* request(
         "/api/routing/behavior",
         "POST",
         "writer",
-        '{"maxRefusalFallbacks":9,"fallbackOnRefusal":false,"alwaysMaximizeAgents":true,"defaultEffort":"high"}',
+        '{"maxRefusalFallbacks":9,"fallbackOnRefusal":false,"alwaysMaximizeAgents":true,"defaultEffort":"high","balanceUsage":true,"balanceUsageDeltaPercent":8}',
       );
       expect(updated.status).toBe(200);
       const behavior = {
@@ -1046,6 +1051,8 @@ it.live(
         maxRefusalFallbacks: 3,
         alwaysMaximizeAgents: true,
         defaultEffort: "high",
+        balanceUsage: true,
+        balanceUsageDeltaPercent: 8,
       };
       expect(yield* Effect.promise(() => updated.json())).toMatchObject({
         ok: true,
@@ -1071,6 +1078,19 @@ it.live(
       expect(fetchCalls).toBe(1);
       expect(yield* fs.readFileString(`${updatedConfig.filePath}.bak`)).toBe(updatedConfig.rawYaml);
       expect(yield* routing.getConfigSnapshot()).toMatchObject({ behavior });
+
+      expect((yield* request("/api/routing/usage", "GET")).status).toBe(401);
+      expect((yield* request("/api/routing/usage", "GET", "reader")).status).toBe(403);
+      const usageRes = yield* request("/api/routing/usage", "GET", "writer");
+      expect(usageRes.status).toBe(200);
+      expect(yield* Effect.promise(() => usageRes.json())).toMatchObject({
+        balanceUsage: true,
+        balanceUsageDeltaPercent: 8,
+        monitorActive: true,
+      });
+      const refreshUsageRes = yield* request("/api/routing/usage/refresh", "POST", "writer");
+      expect(refreshUsageRes.status).toBe(200);
+      expect((yield* request("/api/routing/usage/refresh", "POST", "reader")).status).toBe(403);
 
       const threadRoute = `/api/routing/threads/${threadId}`;
       expect((yield* request(threadRoute, "GET", "reader")).status).toBe(404);

@@ -118,6 +118,7 @@ import {
   RoutingOverviewResponse,
   RoutingReloadResponse,
   RoutingThreadParams,
+  RoutingUsageResponse,
   ThreadRoutingResponse,
 } from "./routing.ts";
 import {
@@ -947,6 +948,20 @@ class EnvironmentRoutingHttpApi extends HttpApiGroup.make("routing")
         EnvironmentOperationForbiddenError,
         ...EnvironmentRoutingReadErrors,
       ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getUsage", "/api/routing/usage", {
+      headers: OptionalBearerHeaders,
+      success: RoutingUsageResponse,
+      error: EnvironmentRoutingReadErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("refreshUsage", "/api/routing/usage/refresh", {
+      headers: OptionalBearerHeaders,
+      success: RoutingUsageResponse,
+      error: EnvironmentRoutingReadErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 
