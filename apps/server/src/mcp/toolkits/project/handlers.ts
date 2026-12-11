@@ -346,6 +346,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ? { instanceId: ARBITER_VIRTUAL_INSTANCE_ID, model: "auto" }
             : undefined);
         let replayedModelSelection = launchedModel;
+        let launchMessage = input.message;
         if (validatedModelSelection?.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
           const routing = yield* Effect.serviceOption(RoutingService);
           if (replaying) {
@@ -362,6 +363,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 code: "invalid_request",
                 message: "Arbiter routing is unavailable.",
               });
+            }
+            if (launchMessage !== undefined) {
+              launchMessage = yield* routing.value.applyPromptDirectives(launchMessage);
             }
             const resolved = yield* routing.value
               .resolveForCommand(commandId, {
@@ -552,7 +556,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 initialMessage: {
                   messageId,
                   ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-                  text: input.message ?? "",
+                  text: launchMessage ?? "",
                   attachments,
                   ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
                 },

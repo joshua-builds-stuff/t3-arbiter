@@ -13,7 +13,7 @@ export function applyRoutingPromptDirectives(text: string, config: RoutingConfig
   if (!config.behavior.always_maximize_agents || !text.trim() || text.includes(parallelismMarker)) {
     return text;
   }
-  return `${text}\n\n${parallelismMarker}\nMaximize parallel execution: decompose this task into independent workstreams and deploy as many non-overlapping parallel subagents / delegated agents as practical to complete the work faster, then synthesize their results.`;
+  return `${text}\n\n${parallelismMarker}\nMaximize parallel execution: the user explicitly enabled "Always deploy max agents" mode. Do NOT execute this sequentially in a single agent. Immediately decompose the request into multiple independent, non-overlapping workstreams and launch parallel subagents right away (using your native subagent tool such as Agent / spawn_agent / invoke_subagent, or delegate_task for cross-provider / specialized work) to run concurrently, then synthesize their results.`;
 }
 
 const REASONING_OPTION_IDS: ReadonlyArray<string> = [
