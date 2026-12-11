@@ -1,4 +1,5 @@
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   CommandId,
   ProviderDriverKind,
   type RunId,
@@ -92,6 +93,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { RoutingService, selectionFromDecision } from "../routing/service.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
@@ -1462,6 +1464,7 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const routing = yield* Effect.serviceOption(RoutingService);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -1783,6 +1786,63 @@ const make = Effect.gen(function* () {
         instanceId: target.modelSelection.instanceId,
       })
       .pipe(Effect.mapError(threadManagementFailure));
+
+  const isArbiterTarget = (target: OrchestratorMcpTarget | undefined): boolean =>
+    target?.providerInstanceId === ARBITER_VIRTUAL_INSTANCE_ID ||
+    target?.driverKind === ProviderDriverKind.make(ARBITER_VIRTUAL_INSTANCE_ID);
+
+  const resolveArbiterTarget = Effect.fn("OrchestratorMcpService.resolveArbiterTarget")(
+    function* (input: {
+      readonly commandId: CommandId;
+      readonly target: OrchestratorMcpTarget | undefined;
+      readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+      readonly prompt: string | undefined;
+      readonly title: string | undefined;
+      readonly cwd: string | undefined;
+      readonly isRetry: boolean;
+    }): Effect.fn.Return<
+      { readonly target: OrchestratorMcpTarget | undefined; readonly routedByArbiter: boolean },
+      OrchestratorMcpFailure
+    > {
+      if (!isArbiterTarget(input.target)) {
+        return { target: input.target, routedByArbiter: false };
+      }
+      if (Option.isNone(routing)) {
+        return yield* failure("provider_unavailable", "Arbiter routing is unavailable.");
+      }
+      const mapRoutingFailure = (error: unknown) =>
+        failure("provider_unavailable", error instanceof Error ? error.message : String(error));
+      const stored = yield* routing.value
+        .getStoredDecision(input.commandId)
+        .pipe(Effect.mapError(mapRoutingFailure));
+      const selection =
+        stored !== null
+          ? selectionFromDecision(stored).modelSelection
+          : input.isRetry
+            ? yield* failure(
+                "provider_unavailable",
+                "Unable to recover the original Arbiter routing decision for this retry.",
+              )
+            : (yield* routing.value
+                .resolveForCommand(input.commandId, {
+                  alias: input.target?.model ?? "auto",
+                  prompt: input.prompt,
+                  title: input.title,
+                  projectId: input.parent.thread.projectId,
+                  projectWorkspaceRoot: input.cwd,
+                })
+                .pipe(Effect.mapError(mapRoutingFailure))).modelSelection;
+      return {
+        routedByArbiter: true,
+        target: {
+          ...input.target,
+          providerInstanceId: selection.instanceId,
+          driverKind: undefined,
+          model: selection.model,
+        },
+      };
+    },
+  );
 
   const resolveTargetRechecking = (
     input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined },
@@ -3000,6 +3060,90 @@ const make = Effect.gen(function* () {
       const inherited = parent?.thread.modelSelection;
       const searchTerms =
         input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const providerCapabilities = providers.map((provider) => {
+        // Snapshots list instances any project enables; delegate_task checks the caller's project.
+        const enabledForCaller =
+          parent === undefined ||
+          resolveProjectProviderInstanceEnabled(
+            settings,
+            parent.thread.projectId,
+            provider.instanceId,
+          );
+        const constraints = providerConstraints(
+          enabledForCaller ? provider : { ...provider, enabled: false },
+          orchestrationCapableInstanceIds.has(provider.instanceId),
+        );
+        const isFavorite = (model: ServerProviderModel) =>
+          (settings.favorites ?? []).some(
+            (favorite) =>
+              favorite.provider === provider.instanceId && favorite.model === model.slug,
+          );
+        const { listed, omitted } = listCapabilityModels({
+          provider,
+          preferences: settings.providerModelPreferences?.[provider.instanceId],
+          searchTerms,
+          isPinned: (model) =>
+            model.isCustom ||
+            (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
+            isFavorite(model),
+        });
+        return {
+          providerInstanceId: provider.instanceId,
+          driverKind: provider.driver,
+          displayName: provider.displayName ?? null,
+          models: listed.map((model) => {
+            const options = model.capabilities?.optionDescriptors ?? [];
+            return {
+              id: model.slug,
+              ...(model.name.toLowerCase() === model.slug.toLowerCase()
+                ? {}
+                : { label: model.name }),
+              ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+              ...(isFavorite(model) ? { favorite: true as const } : {}),
+            };
+          }),
+          ...(omitted === 0 ? {} : { omittedModels: omitted }),
+          ...(provider.supportedRuntimeModes === undefined ||
+          provider.supportedRuntimeModes.length === 0
+            ? {}
+            : { runtimeModes: [...provider.supportedRuntimeModes] }),
+          canRunChildTask: constraints.length === 0,
+          canRunCrossProviderChildTask: constraints.length === 0,
+          constraints: [...constraints],
+        };
+      });
+      const arbiterCapability = Option.isSome(routing)
+        ? yield* Effect.gen(function* () {
+            const { aliases } = yield* routing.value.listAliases();
+            const hasCapableProvider = providerCapabilities.some(
+              (provider) => provider.canRunChildTask,
+            );
+            const providerText = "arbiter auto router";
+            const modelTerms = searchTerms.filter((term) => !providerText.includes(term));
+            const matchingAliases =
+              modelTerms.length === 0
+                ? aliases
+                : aliases.filter((alias) => {
+                    const text =
+                      `${alias.name} ${alias.label} ${alias.description ?? ""}`.toLowerCase();
+                    return modelTerms.every((term) => text.includes(term));
+                  });
+            return {
+              providerInstanceId: ARBITER_VIRTUAL_INSTANCE_ID,
+              driverKind: ProviderDriverKind.make(ARBITER_VIRTUAL_INSTANCE_ID),
+              displayName: "Arbiter (Auto Router)",
+              models: matchingAliases.map((alias) => ({
+                id: alias.name,
+                label: alias.description ? `${alias.label}: ${alias.description}` : alias.label,
+              })),
+              canRunChildTask: hasCapableProvider,
+              canRunCrossProviderChildTask: hasCapableProvider,
+              constraints: hasCapableProvider
+                ? []
+                : ["No enabled provider instance can run a child task."],
+            };
+          })
+        : null;
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
@@ -3014,58 +3158,10 @@ const make = Effect.gen(function* () {
           ) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
-        providers: providers.map((provider) => {
-          // Snapshots list instances any project enables; delegate_task checks the caller's project.
-          const enabledForCaller =
-            parent === undefined ||
-            resolveProjectProviderInstanceEnabled(
-              settings,
-              parent.thread.projectId,
-              provider.instanceId,
-            );
-          const constraints = providerConstraints(
-            enabledForCaller ? provider : { ...provider, enabled: false },
-            orchestrationCapableInstanceIds.has(provider.instanceId),
-          );
-          const isFavorite = (model: ServerProviderModel) =>
-            (settings.favorites ?? []).some(
-              (favorite) =>
-                favorite.provider === provider.instanceId && favorite.model === model.slug,
-            );
-          const { listed, omitted } = listCapabilityModels({
-            provider,
-            preferences: settings.providerModelPreferences?.[provider.instanceId],
-            searchTerms,
-            isPinned: (model) =>
-              model.isCustom ||
-              (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
-              isFavorite(model),
-          });
-          return {
-            providerInstanceId: provider.instanceId,
-            driverKind: provider.driver,
-            displayName: provider.displayName ?? null,
-            models: listed.map((model) => {
-              const options = model.capabilities?.optionDescriptors ?? [];
-              return {
-                id: model.slug,
-                ...(model.name.toLowerCase() === model.slug.toLowerCase()
-                  ? {}
-                  : { label: model.name }),
-                ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
-                ...(isFavorite(model) ? { favorite: true as const } : {}),
-              };
-            }),
-            ...(omitted === 0 ? {} : { omittedModels: omitted }),
-            ...(provider.supportedRuntimeModes === undefined ||
-            provider.supportedRuntimeModes.length === 0
-              ? {}
-              : { runtimeModes: [...provider.supportedRuntimeModes] }),
-            canRunChildTask: constraints.length === 0,
-            canRunCrossProviderChildTask: constraints.length === 0,
-            constraints: [...constraints],
-          };
-        }),
+        providers:
+          arbiterCapability === null
+            ? providerCapabilities
+            : [...providerCapabilities, arbiterCapability],
         features: {
           appOwnedSubagents: true,
           asyncPolling: true,
@@ -3128,11 +3224,26 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const cwd = yield* parentWorkspaceCwd(parent);
+      const baseTaskPrompt = taskPrompt(input);
+      const { target: concreteTarget, routedByArbiter } = yield* resolveArbiterTarget({
+        commandId,
+        target: input.target,
+        parent,
+        prompt: baseTaskPrompt,
+        title,
+        cwd,
+        isRetry: isRetryOfAcceptedDelegation,
+      });
+      const resolvedTaskPrompt =
+        routedByArbiter && Option.isSome(routing)
+          ? yield* routing.value.applyPromptDirectives(baseTaskPrompt)
+          : baseTaskPrompt;
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target: concreteTarget,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
@@ -3232,7 +3343,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
+              task: resolvedTaskPrompt,
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,
               runtimeMode,
@@ -3550,15 +3661,33 @@ const make = Effect.gen(function* () {
                     .getThreadShell(threadId)
                     .pipe(Effect.mapError(threadManagementFailure))
                 : null;
-              const target = yield* resolveTargetRechecking({
-                parent,
-                target:
-                  committedThread === null
-                    ? request.target
-                    : {
+              const { target: concreteTarget, routedByArbiter } =
+                committedThread !== null
+                  ? {
+                      routedByArbiter: false,
+                      target: {
                         ...request.target,
                         providerInstanceId: committedThread.modelSelection.instanceId,
+                        ...(isArbiterTarget(request.target)
+                          ? {
+                              driverKind: undefined,
+                              model: committedThread.modelSelection.model,
+                            }
+                          : {}),
                       },
+                    }
+                  : yield* resolveArbiterTarget({
+                      commandId,
+                      target: request.target,
+                      parent,
+                      prompt: request.prompt,
+                      title: request.title,
+                      cwd,
+                      isRetry: isRetryOfAcceptedCreation,
+                    });
+              const target = yield* resolveTargetRechecking({
+                parent,
+                target: concreteTarget,
                 providers,
                 cwd,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
@@ -3580,8 +3709,14 @@ const make = Effect.gen(function* () {
                 title: request.title,
                 index,
               });
-              const initialMessage =
+              const promptText =
                 request.prompt === undefined
+                  ? undefined
+                  : routedByArbiter && Option.isSome(routing)
+                    ? yield* routing.value.applyPromptDirectives(request.prompt)
+                    : request.prompt;
+              const initialMessage =
+                promptText === undefined
                   ? undefined
                   : {
                       senderThreadId: scope.thread.threadId,
@@ -3590,7 +3725,7 @@ const make = Effect.gen(function* () {
                         requestKey: key,
                         index,
                       }),
-                      text: request.prompt,
+                      text: promptText,
                       attachments: [],
                     };
               const created = yield* threadManagement
