@@ -125,8 +125,8 @@ function BehaviorEffortRow(props: {
         </span>
         <span id={descriptionId} className="block text-xs leading-relaxed text-muted-foreground">
           <T>
-            Sets the default reasoning effort applied to all agents when no per-turn effort is
-            specified. Models clamp to their closest supported level.
+            Overrides reasoning effort for all agents and models. Models clamp to their closest
+            supported level. Choose Model default to use each model&apos;s own effort.
           </T>
         </span>
       </div>

@@ -1015,7 +1015,7 @@ behavior: { max_refusal_fallbacks: 4 }
     expect(isRefusalFailure({ code: "ECONNREFUSED", message: "Connection refused" })).toBe(false);
   });
 
-  it("maps default effort across providers, clamps unsupported levels, and preserves explicit overrides", () => {
+  it("enforces effort override across providers, clamps unsupported levels, and preserves non-effort options", () => {
     const providers: ReadonlyArray<ServerProvider> = [
       snapshot("codex", "codex", {
         models: [
@@ -1068,6 +1068,31 @@ behavior: { max_refusal_fallbacks: 4 }
           },
         ],
       }),
+      snapshot("cursor", "cursor", {
+        models: [
+          {
+            slug: "grok-4.7",
+            name: "Grok 4.7",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoning_effort",
+                  label: "Reasoning effort",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra high" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
       snapshot("claudeAgent", "claudeAgent"),
     ];
 
@@ -1078,7 +1103,7 @@ behavior: { max_refusal_fallbacks: 4 }
       options: [{ id: "reasoningEffort", value: "high" }],
     });
 
-    // Clamps "max" to highest supported value ("xhigh") on Antigravity.
+    // Clamps "max" to highest supported value ("xhigh") on Antigravity and Grok Build.
     const agSelection = {
       instanceId: ProviderInstanceId.make("antigravity"),
       model: "gemini-4-neon",
@@ -1088,12 +1113,40 @@ behavior: { max_refusal_fallbacks: 4 }
       options: [{ id: "thought_level", value: "xhigh" }],
     });
 
-    // Preserves explicit caller effort option.
-    const explicit = {
-      ...codexSelection,
-      options: [{ id: "reasoningEffort", value: "low" }],
+    const grokSelection = {
+      instanceId: ProviderInstanceId.make("cursor"),
+      model: "grok-4.7",
+      options: [
+        { id: "fastMode", value: true },
+        { id: "reasoning_effort", value: "low" },
+      ],
     };
-    expect(applyDefaultEffortOption(explicit, providers, "max")).toBe(explicit);
+    expect(applyDefaultEffortOption(grokSelection, providers, "max")).toEqual({
+      instanceId: ProviderInstanceId.make("cursor"),
+      model: "grok-4.7",
+      options: [
+        { id: "fastMode", value: true },
+        { id: "reasoning_effort", value: "xhigh" },
+      ],
+    });
+
+    // Replaces prior/inherited effort while preserving non-reasoning options, and returns same ref when unchanged.
+    const priorLow = {
+      ...codexSelection,
+      options: [
+        { id: "serviceTier", value: "priority" },
+        { id: "reasoningEffort", value: "low" },
+      ],
+    };
+    const overridden = applyDefaultEffortOption(priorLow, providers, "high");
+    expect(overridden).toEqual({
+      ...codexSelection,
+      options: [
+        { id: "serviceTier", value: "priority" },
+        { id: "reasoningEffort", value: "high" },
+      ],
+    });
+    expect(applyDefaultEffortOption(overridden, providers, "high")).toBe(overridden);
 
     // Falls back to driver default option id when catalog descriptors are absent.
     const claudeSelection = {

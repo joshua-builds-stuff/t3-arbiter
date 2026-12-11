@@ -865,13 +865,20 @@ const make = Effect.gen(function* () {
       switch (command.type) {
         case "thread.model-selection.set":
         case "queued-run.edit":
-        case "provider.switch":
+        case "provider.switch": {
           if (command.modelSelection?.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
             return yield* reject(
               "Arbiter routing is only available when creating a thread or dispatching a message. Select a concrete provider and model.",
             );
           }
-          return { command, routed: false };
+          if (command.modelSelection === undefined) return { command, routed: false };
+          const modelSelection = yield* withDefaultEffort(command.modelSelection);
+          return {
+            command:
+              modelSelection === command.modelSelection ? command : { ...command, modelSelection },
+            routed: false,
+          };
+        }
         case "delegated_task.request":
         case "delegated_task.remote.request": {
           if (command.modelSelection.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
@@ -890,7 +897,20 @@ const make = Effect.gen(function* () {
         case "message.dispatch": {
           const selection = command.modelSelection;
           if (selection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) {
-            if (selection === undefined) return { command, routed: false };
+            if (selection === undefined) {
+              if (
+                command.type === "message.dispatch" &&
+                Option.isSome(routing) &&
+                (yield* routing.value.hasDefaultEffortOverride())
+              ) {
+                const thread = (yield* orchestrator.getThreadRecords(command.threadId, [])).thread;
+                const modelSelection = yield* withDefaultEffort(thread.modelSelection);
+                if (modelSelection !== thread.modelSelection) {
+                  return { command: { ...command, modelSelection }, routed: false };
+                }
+              }
+              return { command, routed: false };
+            }
             const modelSelection = yield* withDefaultEffort(selection);
             return {
               command: modelSelection === selection ? command : { ...command, modelSelection },

@@ -273,6 +273,12 @@ const make = Effect.fn("RoutingService.make")(function* (
   const applyPromptDirectives = (text: string) =>
     Effect.map(config.current, ({ config }) => applyRoutingPromptDirectives(text, config));
 
+  const hasDefaultEffortOverride = () =>
+    Effect.map(
+      config.current,
+      ({ config: active }) => active.behavior.default_effort !== "default",
+    );
+
   const applyDefaultEffort = Effect.fn("RoutingService.applyDefaultEffort")(function* (
     selection: ModelSelection,
   ) {
@@ -492,6 +498,7 @@ const make = Effect.fn("RoutingService.make")(function* (
     resolveForCommand,
     resolveCrossProviderFallbackForCommand,
     applyPromptDirectives,
+    hasDefaultEffortOverride,
     applyDefaultEffort,
     getStoredDecision: store.getDecision,
     listAliases,

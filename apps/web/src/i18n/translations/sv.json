@@ -15537,7 +15537,7 @@
   "93104cc8116492c6": ["Failed ", ["time"], ". Arbiter keeps routing with the last valid config."],
   "aaa181fd4675bff5": "routing.yaml contents",
   "a3aaf22709022872": "Default effort for all agents",
-  "fe8a29cbd1542602": "Sets the default reasoning effort applied to all agents when no per-turn effort is specified. Models clamp to their closest supported level.",
+  "29e4ac06c3ac066f": "Overrides reasoning effort for all agents and models. Models clamp to their closest supported level. Choose Model default to use each model's own effort.",
   "27b43d4ac336feda": "Routing behavior",
   "3eb0bf79948224ad": "Changes are written to routing.yaml and apply to the next routed turn.",
   "54e63017c8e64480": "Changing routing behavior needs settings access.",
