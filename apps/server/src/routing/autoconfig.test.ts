@@ -184,6 +184,58 @@ describe("Artificial Analysis autoconfiguration", () => {
     });
   });
 
+  it("excludes models hidden in providerModelPreferences", async () => {
+    const models = await fetchArtificialAnalysisLeaderboard(async () => new Response(fixture));
+    const current = Result.getOrThrow(parseRoutingConfigYaml(DEFAULT_STARTER_ROUTING_YAML));
+    const providers: ServerProvider[] = [
+      {
+        ...provider("codex", "gpt-6.2-atlas"),
+        instanceId: ProviderInstanceId.make("cursor"),
+        driver: ProviderDriverKind.make("cursor"),
+        models: [
+          {
+            slug: "gpt-6.2-atlas",
+            name: "GPT-6.2 Atlas",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: "claude-nova-5.2",
+            name: "Claude Nova 5.2",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      },
+      provider("codex", "gpt-6.2-atlas"),
+    ];
+    const generated = generateRoutingConfig(current, providers, models, "", {
+      [ProviderInstanceId.make("cursor")]: {
+        hiddenModels: ["gpt-6.2-atlas"],
+        modelOrder: [],
+      },
+    });
+    expect(generated.matchedModelsCount).toBe(2);
+    // cursor must only ever use its single non-hidden model (claude-nova-5.2), never gpt-6.2-atlas
+    const cursorRefs = [
+      ...generated.config.fallback_chain,
+      ...generated.config.policies.flatMap((policy) => [policy.target, ...(policy.fallback ?? [])]),
+    ].filter((ref) => typeof ref !== "string" && ref.provider === "cursor");
+    expect(cursorRefs.length).toBeGreaterThan(0);
+    expect(
+      cursorRefs.every((ref) => typeof ref !== "string" && ref.model === "claude-nova-5.2"),
+    ).toBe(true);
+
+    // If every model on cursor is hidden, cursor is excluded completely.
+    const allHidden = generateRoutingConfig(current, providers, models, "", {
+      [ProviderInstanceId.make("cursor")]: {
+        hiddenModels: ["gpt-6.2-atlas", "claude-nova-5.2"],
+        modelOrder: [],
+      },
+    });
+    expect(allHidden.providersUsed).toEqual(["codex"]);
+  });
+
   it("handles a challenge, an HTTP error, and an unrecognized page", async () => {
     await expect(
       fetchArtificialAnalysisLeaderboard(

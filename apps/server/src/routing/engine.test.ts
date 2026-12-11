@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1104,5 +1104,38 @@ behavior: { max_refusal_fallbacks: 4 }
       ...claudeSelection,
       options: [{ id: "effort", value: "xhigh" }],
     });
+  });
+
+  it("treats models hidden in providerModelPreferences as disabled during availability checks", () => {
+    const checker = makeProviderAvailabilityChecker({
+      providers: [
+        snapshot("cursor", "cursor", {
+          models: [
+            { slug: "grok-4.7", name: "Grok 4.7", isCustom: false, capabilities: null },
+            { slug: "muse-ember-1.1", name: "Muse Ember 1.1", isCustom: false, capabilities: null },
+          ],
+        }),
+      ],
+      settings: {
+        providerInstances: {
+          [ProviderInstanceId.make("cursor")]: {
+            driver: ProviderDriverKind.make("cursor"),
+            enabled: true,
+            config: {},
+          },
+        },
+        projectSettingsOverrides: {},
+        providerModelPreferences: {
+          [ProviderInstanceId.make("cursor")]: {
+            hiddenModels: ["muse-ember-1.1"],
+            modelOrder: [],
+          },
+        },
+      },
+    });
+    expect(checker({ provider: "cursor", model: "grok-4.7", source: "policy" }, NOW)).toBeNull();
+    expect(checker({ provider: "cursor", model: "muse-ember-1.1", source: "policy" }, NOW)).toBe(
+      "disabled",
+    );
   });
 });

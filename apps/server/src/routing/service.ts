@@ -405,6 +405,7 @@ const make = Effect.fn("RoutingService.make")(function* (
           const rawYaml = yield* readYaml;
           const active = yield* Effect.fromResult(parseRoutingConfigYaml(rawYaml));
           const snapshots = yield* providers.getProviders;
+          const liveSettings = yield* settings.getSettings;
           const configured = yield* Effect.try({
             try: () => {
               const generated = generateRoutingConfig(
@@ -412,6 +413,7 @@ const make = Effect.fn("RoutingService.make")(function* (
                 snapshots,
                 leaderboard.success,
                 prompt,
+                liveSettings.providerModelPreferences,
               );
               return { ...generated, contents: stringify(generated.config) };
             },

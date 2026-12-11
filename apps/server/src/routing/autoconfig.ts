@@ -1,6 +1,7 @@
 import {
   isProviderAvailable,
   type ServerProvider,
+  type ServerSettings,
   type UsageModelPriceOverride,
 } from "@t3tools/contracts";
 
@@ -371,16 +372,27 @@ export function generateRoutingConfig(
   snapshots: readonly ServerProvider[],
   leaderboard: readonly LeaderboardModel[],
   prompt = "",
+  providerModelPreferences?: ServerSettings["providerModelPreferences"],
 ) {
-  const ready = snapshots.filter(
-    (provider) =>
-      provider.instanceId !== ARBITER_INSTANCE_ID &&
-      provider.enabled &&
-      provider.installed &&
-      provider.status === "ready" &&
-      isProviderAvailable(provider) &&
-      provider.auth.status !== "unauthenticated",
-  );
+  const ready = snapshots
+    .filter(
+      (provider) =>
+        provider.instanceId !== ARBITER_INSTANCE_ID &&
+        provider.enabled &&
+        provider.installed &&
+        provider.status === "ready" &&
+        isProviderAvailable(provider) &&
+        provider.auth.status !== "unauthenticated",
+    )
+    .map((provider) => {
+      const hidden = new Set(providerModelPreferences?.[provider.instanceId]?.hiddenModels ?? []);
+      if (hidden.size === 0) return provider;
+      return {
+        ...provider,
+        models: provider.models.filter((model) => model.isCustom || !hidden.has(model.slug)),
+      };
+    })
+    .filter((provider) => provider.models.length > 0);
   const matched = matchModels(ready, leaderboard);
   if (matched.length === 0) {
     throw new Error(

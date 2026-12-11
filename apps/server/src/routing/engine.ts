@@ -275,7 +275,10 @@ function formatRationale(input: {
 export function makeProviderAvailabilityChecker(input: {
   readonly providers: readonly ServerProvider[];
   readonly settings?:
-    | Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">
+    | Pick<
+        ServerSettings,
+        "providerInstances" | "projectSettingsOverrides" | "providerModelPreferences"
+      >
     | undefined;
   readonly projectId?: ProjectId | null | undefined;
 }): ProviderAvailabilityChecker {
@@ -292,6 +295,13 @@ export function makeProviderAvailabilityChecker(input: {
     if (!snapshot.enabled) return "disabled";
     if (!snapshot.installed || !isProviderAvailable(snapshot)) return "unavailable";
     if (snapshot.auth.status === "unauthenticated") return "unauthenticated";
+    const hidden = input.settings?.providerModelPreferences?.[instanceId]?.hiddenModels;
+    if (hidden !== undefined && hidden.includes(candidate.model)) {
+      const isCustom = snapshot.models.some(
+        (model) => model.slug === candidate.model && model.isCustom,
+      );
+      if (!isCustom) return "disabled";
+    }
     if (exhaustedUsageWindow(snapshot, now, candidate.model)) return "quota-exhausted";
     return null;
   };
