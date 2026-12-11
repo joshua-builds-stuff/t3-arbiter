@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -18,6 +19,8 @@ import {
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
@@ -38,6 +41,10 @@ import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as Cooldown from "../../../routing/cooldown.ts";
+import { RoutingService } from "../../../routing/service.ts";
+import { RoutingStore } from "../../../routing/store.ts";
+import { layerFromPath as layerRoutingConfig } from "../../../routing/watcher.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
@@ -610,6 +617,137 @@ it.effect("only a full-access client may pick the agent's own mode at launch", (
     expect(fullAccess.launched.map((launch) => launch.modelSelection.options)).toEqual([
       [{ id: "_t3/session-mode", value: "yolo" }],
     ]);
+  }),
+);
+
+it.effect("Arbiter launch shorthand resolves before concrete model and mode validation", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const selected = { instanceId, model: "claude-sonnet-5-5" };
+    const explicit = { instanceId, model: "claude-opus-5-5" };
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched,
+      providers: [
+        {
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          auth: { status: "authenticated" },
+          checkedAt: "2026-01-01T00:00:00Z",
+          models: [selected.model, explicit.model].map((slug) => ({
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: null,
+          })),
+          supportedRuntimeModes: ["approval-required"],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+    });
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let calls = 0;
+    const routing = RoutingService.layerWithClassifier((request) =>
+      Effect.gen(function* () {
+        calls++;
+        yield* Deferred.succeed(entered, undefined);
+        yield* Deferred.await(release);
+        return {
+          ok: true as const,
+          domain: "ui",
+          difficulty: "med",
+          latencyMs: 0,
+          model: request.model,
+        };
+      }),
+    ).pipe(
+      Layer.provide(
+        Layer.unwrap(
+          Effect.gen(function* () {
+            const { stateDir } = yield* ServerConfig.ServerConfig;
+            const path = yield* Path.Path;
+            return Layer.mergeAll(
+              Cooldown.layer,
+              RoutingStore.layer,
+              layerRoutingConfig(path.join(stateDir, "routing.yaml"), { watch: false }),
+            );
+          }),
+        ),
+      ),
+      Layer.provideMerge(dependencies),
+    );
+    const routingContext = Layer.succeedContext(yield* Layer.build(routing));
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+          Layer.provide(routingContext),
+        ),
+      ),
+    );
+    const launch = (
+      target: { agent?: "arbiter"; modelSelection?: ModelSelection; runtimeMode?: RuntimeMode },
+      clientRequestId: string,
+    ) =>
+      toolkit
+        .handle("t3_thread_launch", {
+          title: "Work",
+          projectId,
+          clientRequestId,
+          runtimeMode: "approval-required",
+          ...target,
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((output) => output.at(-1)?.result),
+          Effect.provide(routingContext),
+        );
+
+    const first = yield* launch({ agent: "arbiter" }, "arbiter-launch").pipe(Effect.forkScoped);
+    yield* Effect.raceFirst(
+      Deferred.await(entered),
+      Fiber.join(first).pipe(
+        Effect.tap((result) => Effect.sync(() => expect.fail(JSON.stringify(result)))),
+      ),
+    );
+    const retry = yield* launch(
+      {
+        modelSelection: { instanceId: ARBITER_VIRTUAL_INSTANCE_ID, model: "auto" },
+      },
+      "arbiter-launch",
+    ).pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(first)).toMatchObject({
+      modelSelection: selected,
+    });
+    expect(yield* Fiber.join(retry)).toMatchObject({ modelSelection: selected });
+    expect(calls).toBe(1);
+    expect(launched.slice(0, 2).map((input) => input.modelSelection)).toEqual([selected, selected]);
+    expect(launched[0]?.commandId).toEqual(launched[1]?.commandId);
+    expect(launched[0]?.runtimeMode).toBe("approval-required");
+    expect(launched[0]?.initialMessage).toBeUndefined();
+
+    expect(
+      yield* launch({ agent: "arbiter", modelSelection: explicit }, "explicit-launch"),
+    ).toMatchObject({
+      modelSelection: explicit,
+    });
+    expect(
+      yield* launch({ agent: "arbiter", runtimeMode: "full-access" }, "unsupported-mode"),
+    ).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining(
+        `Provider ${instanceId} does not offer runtime mode full-access`,
+      ),
+    });
+    expect(launched).toHaveLength(3);
   }),
 );
 

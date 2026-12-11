@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { RegistryContext } from "@effect/atom-react";
 import { T, useGT, plural, part } from "gt-react";
+import { RouteIcon } from "lucide-react";
 import {
   createContext,
   memo,
@@ -33,6 +34,8 @@ import { shortcutLabelForCommand } from "../../keybindings";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ArbiterPickerSection, formatArbiterAliasLabel } from "../routing/ArbiterPickerSection";
+import { useRoutingAliases } from "../routing/routingClient";
 
 /** Holds the page still behind the open picker; its lifetime is the popup element's. */
 function lockBackgroundScroll(popup: HTMLElement | null) {
@@ -128,6 +131,16 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
    */
   effortColumn?: ReactNode;
   footer?: ReactNode;
+  /**
+   * Arbiter routing for the composer's next send. Honored only when `isComposerOwned`, so
+   * settings and text-generation pickers can never select the virtual "arbiter" instance.
+   */
+  arbiter?:
+    | {
+        readonly pendingAlias: string | null;
+        readonly onSelectAlias: (alias: string) => void;
+      }
+    | undefined;
 }) {
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
@@ -156,6 +169,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const isCoarsePointer = useMediaQuery({ pointer: "coarse" });
   const size = props.size ?? "sm";
   const docked = props.effortColumn !== undefined;
+  const arbiter = props.isComposerOwned === true ? props.arbiter : undefined;
+  const routingAliases = useRoutingAliases(props.environmentId, arbiter !== undefined);
+  const pendingArbiterAlias = arbiter?.pendingAlias ?? null;
+  const arbiterTriggerLabel =
+    pendingArbiterAlias === null
+      ? null
+      : formatArbiterAliasLabel(pendingArbiterAlias, routingAliases, gt);
 
   const activeEntry =
     props.instanceEntries.find((entry) => entry.instanceId === props.activeInstanceId) ?? null;
@@ -283,14 +303,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || gt`Choose models`
     : undefined;
   const triggerTooltipContent = [
-    props.triggerLabel ?? allModelNames ?? triggerLabel,
-    props.triggerDetail,
+    arbiterTriggerLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
+    arbiterTriggerLabel === null ? props.triggerDetail : null,
     shortcutLabel,
   ]
     .filter(Boolean)
     .join(" · ");
 
-  const triggerText = props.triggerLabel ?? multipleLabel ?? triggerTitle;
+  const triggerText = arbiterTriggerLabel ?? props.triggerLabel ?? multipleLabel ?? triggerTitle;
   const triggerTextProps = {
     className: cn(
       "min-w-0 flex-1 overflow-hidden truncate",
@@ -329,6 +349,22 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           : (props.getModelDisabledReason?.(instanceId, model) ?? null)
       }
       onInstanceModelChange={handleInstanceModelChange}
+      {...(arbiter
+        ? {
+            listHeader: (
+              <ArbiterPickerSection
+                aliases={routingAliases}
+                selectedAlias={pendingArbiterAlias}
+                disabled={props.disabled}
+                onSelectAlias={(alias) => {
+                  if (props.disabled) return;
+                  arbiter.onSelectAlias(alias);
+                  setIsMenuOpen(false);
+                }}
+              />
+            ),
+          }
+        : {})}
       {...(docked
         ? {
             docked,
@@ -362,8 +398,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <ComposerControl
             ref={triggerRef}
             aria-label={[
-              props.triggerAriaLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
-              props.triggerDetail,
+              arbiterTriggerLabel ??
+                props.triggerAriaLabel ??
+                props.triggerLabel ??
+                allModelNames ??
+                triggerLabel,
+              arbiterTriggerLabel === null ? props.triggerDetail : null,
             ]
               .filter(Boolean)
               .join(", ")}
@@ -394,7 +434,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         <span
           className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
         >
-          {selectedEntries && props.triggerLabel === undefined ? (
+          {arbiterTriggerLabel !== null ? (
+            <span data-chat-provider-model-picker-icon className="contents">
+              <RouteIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+            </span>
+          ) : selectedEntries && props.triggerLabel === undefined ? (
             <span
               data-chat-provider-model-picker-icon
               className="flex shrink-0 items-center -space-x-1"
@@ -452,8 +496,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               {triggerText}
             </SharedTooltipTrigger>
           )}
-          {props.triggerSuffix}
-          {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
+          {arbiterTriggerLabel === null ? props.triggerSuffix : null}
+          {arbiterTriggerLabel === null &&
+          selectedModel?.isUnavailable &&
+          !selectedEntries &&
+          props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               <T context="badge on a model that cannot be selected">Unavailable</T>
             </Badge>

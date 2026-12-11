@@ -23,6 +23,7 @@ import {
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   AuthOrchestrationOperateScope,
   type ComposerContextRecord,
   DEFAULT_MODEL,
@@ -778,7 +779,15 @@ export function useComposerSend(input: ComposerSendInput) {
       notifyDirectAnnotationAttached();
       return;
     }
-    const multipleModelSelections = sendCtx.multipleModelSelections;
+    // An Arbiter alias routes this one send; the server resolves it to a concrete model.
+    const pendingArbiterAlias = sendCtx.pendingArbiterAlias ?? null;
+    const multipleModelSelections =
+      pendingArbiterAlias === null ? sendCtx.multipleModelSelections : null;
+    // Steering joins the active run on its current model; an Arbiter route needs a run of its own.
+    const turnDispatchModeFor = (mode: ComposerDispatchMode): ComposerDispatchMode =>
+      pendingArbiterAlias !== null && phase === "running" && (mode === "steer" || mode === "auto")
+        ? "queue"
+        : mode;
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
         approval.supportsFeedback && approval.requestId === sendCtx.shownPendingApprovalIds[0],
@@ -1084,7 +1093,7 @@ export function useComposerSend(input: ComposerSendInput) {
       resumeCompactionTokens,
       keepFullHistory,
       phase,
-      dispatchMode,
+      dispatchMode: turnDispatchModeFor(dispatchMode),
       freshContext: freshArm !== undefined,
     });
     if (missingWorktreeBaseBranch) {
@@ -1495,7 +1504,7 @@ export function useComposerSend(input: ComposerSendInput) {
       streaming: false,
       ...(shouldQueueBehindActiveRun
         ? { inputIntent: "queued_turn" as const }
-        : phase === "running" && dispatchMode === "steer"
+        : phase === "running" && turnDispatchModeFor(dispatchMode) === "steer"
           ? { inputIntent: "steer" as const }
           : {}),
     };
@@ -1534,11 +1543,19 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     const title = deriveComposerSendTitle(sendSnapshot);
-    const threadCreateModelSelection = createModelSelection(
-      ctxSelectedModelSelection.instanceId,
-      ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
-      ctxSelectedModelSelection.options,
-    );
+    // The virtual Arbiter selection goes only on the new turn (and the thread it creates); the
+    // server resolves it before dispatch. `/compact` and queued edits keep the concrete model.
+    const arbiterModelSelection =
+      pendingArbiterAlias === null
+        ? null
+        : createModelSelection(ARBITER_VIRTUAL_INSTANCE_ID, pendingArbiterAlias);
+    const threadCreateModelSelection =
+      arbiterModelSelection ??
+      createModelSelection(
+        ctxSelectedModelSelection.instanceId,
+        ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
+        ctxSelectedModelSelection.options,
+      );
 
     let failure: AtomCommandResult<unknown, unknown> | null = null;
 
@@ -1662,7 +1679,7 @@ export function useComposerSend(input: ComposerSendInput) {
               ),
             }),
           },
-          modelSelection: ctxSelectedModelSelection,
+          modelSelection: arbiterModelSelection ?? ctxSelectedModelSelection,
           titleSeed: title,
           runtimeMode,
           interactionMode: DEFAULT_INTERACTION_MODE,
@@ -1697,9 +1714,15 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       const startResult = await startPromise;
       if (startResult._tag === "Failure") {
+        // A rejected Arbiter send keeps its alias, so retrying routes the same way.
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (pendingArbiterAlias !== null) {
+          // Accepted: the thread now holds the resolved concrete model, which the next turn
+          // inherits, so drop both the alias and any older explicit concrete pick.
+          useComposerDraftStore.getState().clearPendingArbiterAlias(composerDraftTarget, true);
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

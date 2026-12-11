@@ -1,4 +1,5 @@
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   CommandId,
   linkOriginIsFenced,
   MessageId,
@@ -32,6 +33,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { RoutingService, selectionFromDecision } from "../../../routing/service.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -334,16 +336,62 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               }
             : input.workspaceStrategy;
-        let validatedModelSelection = input.modelSelection;
-        if (!replaying && input.modelSelection !== undefined) {
-          const requestedSelection = input.modelSelection;
+        const cwd =
+          workspaceStrategy?.type === "existing_worktree"
+            ? workspaceStrategy.worktreePath
+            : project?.workspaceRoot;
+        let validatedModelSelection: ModelSelection | undefined =
+          input.modelSelection ??
+          (input.agent === "arbiter"
+            ? { instanceId: ARBITER_VIRTUAL_INSTANCE_ID, model: "auto" }
+            : undefined);
+        let replayedModelSelection = launchedModel;
+        if (validatedModelSelection?.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
+          const routing = yield* Effect.serviceOption(RoutingService);
+          if (replaying) {
+            if (Option.isSome(routing)) {
+              const decision = yield* routing.value
+                .getStoredDecision(commandId)
+                .pipe(Effect.mapError(unavailable));
+              if (decision !== null)
+                replayedModelSelection = selectionFromDecision(decision).modelSelection;
+            }
+          } else {
+            if (Option.isNone(routing)) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Arbiter routing is unavailable.",
+              });
+            }
+            const resolved = yield* routing.value
+              .resolveForCommand(commandId, {
+                alias: validatedModelSelection.model,
+                prompt: input.message,
+                title: input.title,
+                projectId,
+                projectWorkspaceRoot: cwd,
+                attachments,
+              })
+              .pipe(
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({
+                      code:
+                        error._tag === "UnknownRoutingAliasError" ||
+                        error._tag === "NoRoutingCandidateError"
+                          ? "model_unavailable"
+                          : "orchestration_error",
+                      message: error.message,
+                    }),
+                ),
+              );
+            validatedModelSelection = resolved.modelSelection;
+          }
+        }
+        if (!replaying && validatedModelSelection !== undefined) {
+          const requestedSelection = validatedModelSelection;
           const { instanceId, model } = requestedSelection;
           const registry = yield* ProviderRegistry.ProviderRegistry;
-          // The thread runs in this folder, whose own provider config can add models.
-          const cwd =
-            workspaceStrategy?.type === "existing_worktree"
-              ? workspaceStrategy.worktreePath
-              : project?.workspaceRoot;
           const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
             providers: ReadonlyArray<ServerProvider>,
           ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
@@ -447,7 +495,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // within the ceiling it was approved with.
         const projectDefaults = caller === undefined ? projectSettings : undefined;
         const modelSelection =
-          launchedModel ??
+          replayedModelSelection ??
           validatedModelSelection ??
           caller?.modelSelection ??
           (projectDefaults

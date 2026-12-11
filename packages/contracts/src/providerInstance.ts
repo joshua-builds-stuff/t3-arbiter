@@ -94,20 +94,38 @@ export const withProviderUsageAccess = (
   usageAccess: ProviderUsageAccess,
 ): ProviderInstanceConfig => ({ ...(instance ?? { driver }), usageAccess });
 
+/**
+ * Reserved for the virtual Arbiter router. It never names a real provider instance, so no
+ * custom instance may be created, upserted or removed under it.
+ */
+export const ARBITER_VIRTUAL_INSTANCE_ID = ProviderInstanceId.make("arbiter");
+
+const isReservedProviderInstanceId = (instanceId: string): boolean =>
+  instanceId === ARBITER_VIRTUAL_INSTANCE_ID;
+
+/** An instance id a user may register; rejects the reserved Arbiter id. */
+export const CustomProviderInstanceId = ProviderInstanceId.check(
+  Schema.makeFilter((instanceId: string) =>
+    isReservedProviderInstanceId(instanceId)
+      ? `"${ARBITER_VIRTUAL_INSTANCE_ID}" is a reserved provider instance id`
+      : true,
+  ),
+);
+
 export const ProviderInstanceMutation = Schema.Union([
   Schema.Struct({
     operation: Schema.Literal("create"),
-    instanceId: ProviderInstanceId,
+    instanceId: CustomProviderInstanceId,
     instance: ProviderInstanceConfig,
   }),
   Schema.Struct({
     operation: Schema.Literal("upsert"),
-    instanceId: ProviderInstanceId,
+    instanceId: CustomProviderInstanceId,
     instance: ProviderInstanceConfig,
   }),
   Schema.Struct({
     operation: Schema.Literal("remove"),
-    instanceId: ProviderInstanceId,
+    instanceId: CustomProviderInstanceId,
   }),
 ]);
 export type ProviderInstanceMutation = typeof ProviderInstanceMutation.Type;

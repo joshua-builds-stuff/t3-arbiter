@@ -275,11 +275,17 @@ export function ComposerModelPicker({
   onMultipleModelSelectionsChange,
   selectedModelSelection,
   onProviderModelSelect,
+  pendingArbiterAlias,
+  onArbiterAliasSelect,
   ...pickerProps
 }: Omit<
   ComponentProps<typeof ProviderModelPicker>,
-  "selectedModels" | "onToggleModel" | "onInstanceModelChange"
+  "selectedModels" | "onToggleModel" | "onInstanceModelChange" | "arbiter"
 > & {
+  /** The Arbiter alias the next send routes through, if one is picked. */
+  readonly pendingArbiterAlias?: string | null;
+  /** Offers Arbiter aliases in the picker; absent where Arbiter is not available. */
+  readonly onArbiterAliasSelect?: ((alias: string) => void) | undefined;
   readonly multipleModelsEnabled: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   readonly onMultipleModelSelectionsChange: (
@@ -322,6 +328,18 @@ export function ComposerModelPicker({
   return (
     <ProviderModelPicker
       {...pickerProps}
+      {...(onArbiterAliasSelect
+        ? {
+            arbiter: {
+              pendingAlias: pendingArbiterAlias ?? null,
+              onSelectAlias: (alias: string) => {
+                // Arbiter picks one model per send, so it replaces a multiple-model start.
+                onMultipleModelSelectionsChange(null);
+                onArbiterAliasSelect(alias);
+              },
+            },
+          }
+        : {})}
       {...(multipleModelsEnabled
         ? {
             ...(multipleModelSelections !== null

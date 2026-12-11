@@ -51,6 +51,7 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ThreadRoutingBadge } from "../routing/ThreadRoutingBadge";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -424,6 +425,12 @@ export const ChatHeader = memo(function ChatHeader({
                 From <Var>{activeThreadLinkOrigin}</Var>
               </T>
             </SharedTooltipTrigger>
+          ) : null}
+          {renamingTitle === null && isServerThread ? (
+            <ThreadRoutingBadge
+              environmentId={activeThreadEnvironmentId}
+              threadId={activeThreadId}
+            />
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>

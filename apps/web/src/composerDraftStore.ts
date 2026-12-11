@@ -572,6 +572,11 @@ interface ComposerDraftStoreState {
     Record<ProviderInstanceId, Partial<Record<string, ReadonlyArray<ProviderOptionSelection>>>>
   >;
   stickyActiveProvider: ProviderInstanceId | null;
+  /**
+   * The Arbiter alias picked for each composer's next send. In memory only, never persisted:
+   * "arbiter" names no real provider instance, and the server resolves the alias once per send.
+   */
+  pendingArbiterAliasByTarget: Record<string, string>;
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
   getDraftSessionByLogicalProjectKey: (logicalProjectKey: string) => ProjectDraftSession | null;
   getDraftThreadByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
@@ -660,6 +665,17 @@ interface ComposerDraftStoreState {
   ) => void;
   /** Lets the thread's model show again once the server accepted this exact pick. */
   releaseModelSelection: (threadRef: ScopedThreadRef, modelSelection: ModelSelection) => void;
+  /** Routes the next send through Arbiter; leaves the concrete selection and sticky prefs alone. */
+  setPendingArbiterAlias: (target: ComposerThreadTarget, alias: string) => void;
+  /**
+   * Drops the pending Arbiter alias. After an accepted Arbiter send, `clearExplicitConcreteSelection`
+   * also releases the draft's older explicit concrete pick, so the next turn follows the model the
+   * server committed to the thread.
+   */
+  clearPendingArbiterAlias: (
+    target: ComposerThreadTarget,
+    clearExplicitConcreteSelection?: boolean,
+  ) => void;
   applyStickyState: (threadRef: ComposerThreadTarget) => void;
   setProviderModelOptions: (
     threadRef: ComposerThreadTarget,
@@ -2860,6 +2876,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         stickyModelSelectionByProvider: {},
         stickyOptionsByModelByProvider: {},
         stickyActiveProvider: null,
+        pendingArbiterAliasByTarget: {},
         getComposerDraft: (target) => getComposerDraftState(get(), target),
         getDraftSessionByLogicalProjectKey: (logicalProjectKey) => {
           const normalizedLogicalProjectKey = logicalProjectDraftKey(logicalProjectKey);
@@ -3465,6 +3482,48 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             if (shouldRemoveDraft(next)) delete draftsByThreadKey[threadKey];
             else draftsByThreadKey[threadKey] = next;
             return { draftsByThreadKey };
+          });
+        },
+        setPendingArbiterAlias: (target, alias) => {
+          const key = pendingArbiterAliasKey(get(), target);
+          const trimmed = alias.trim();
+          if (key.length === 0 || trimmed.length === 0) return;
+          set((state) =>
+            state.pendingArbiterAliasByTarget[key] === trimmed
+              ? state
+              : {
+                  pendingArbiterAliasByTarget: {
+                    ...state.pendingArbiterAliasByTarget,
+                    [key]: trimmed,
+                  },
+                },
+          );
+        },
+        clearPendingArbiterAlias: (target, clearExplicitConcreteSelection) => {
+          const key = pendingArbiterAliasKey(get(), target);
+          if (key.length === 0) return;
+          set((state) => {
+            const next: Partial<ComposerDraftStoreState> = {};
+            if (key in state.pendingArbiterAliasByTarget) {
+              const { [key]: _cleared, ...remaining } = state.pendingArbiterAliasByTarget;
+              next.pendingArbiterAliasByTarget = remaining;
+            }
+            const draftKey = resolveComposerDraftKey(state, target);
+            const draft = draftKey === null ? undefined : state.draftsByThreadKey[draftKey];
+            if (
+              clearExplicitConcreteSelection === true &&
+              draftKey !== null &&
+              draft !== undefined &&
+              (draft.modelSelectionExplicit === true || draft.activeProvider !== null)
+            ) {
+              const { modelSelectionExplicit: _explicit, ...retained } = draft;
+              const released = { ...retained, activeProvider: null, modelSelectionByProvider: {} };
+              const draftsByThreadKey = { ...state.draftsByThreadKey };
+              if (shouldRemoveDraft(released)) delete draftsByThreadKey[draftKey];
+              else draftsByThreadKey[draftKey] = released;
+              next.draftsByThreadKey = draftsByThreadKey;
+            }
+            return Object.keys(next).length === 0 ? state : next;
           });
         },
         setProviderModelOptions: (threadRef, provider, nextProviderOptions, options) => {
@@ -4839,6 +4898,20 @@ export function useComposerThreadDraft(threadRef: ComposerThreadTarget): Compose
   return useComposerDraftStore((state) => {
     return getComposerDraftState(state, threadRef) ?? EMPTY_THREAD_DRAFT;
   });
+}
+
+function pendingArbiterAliasKey(
+  state: ComposerThreadLookupState,
+  target: ComposerThreadTarget,
+): string {
+  return resolveComposerDraftKey(state, target) ?? composerTargetKey(target);
+}
+
+/** The Arbiter alias the composer's next send routes through, or null for its concrete model. */
+export function usePendingArbiterAlias(target: ComposerThreadTarget): string | null {
+  return useComposerDraftStore(
+    (state) => state.pendingArbiterAliasByTarget[pendingArbiterAliasKey(state, target)] ?? null,
+  );
 }
 
 export function useThreadHasUnsentDraft(threadRef: ScopedThreadRef | null): boolean {

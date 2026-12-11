@@ -108,6 +108,15 @@ import {
   PullRequestUnavailableError,
 } from "./pullRequest.ts";
 import {
+  RoutingAliasesResponse,
+  RoutingConfigResponse,
+  RoutingOverviewQuery,
+  RoutingOverviewResponse,
+  RoutingReloadResponse,
+  RoutingThreadParams,
+  ThreadRoutingResponse,
+} from "./routing.ts";
+import {
   RelayCloudEnvironmentHealthRequest,
   RelayCloudMintCredentialRequest,
   RelayEnvironmentConfigRequest,
@@ -865,6 +874,54 @@ class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 
+const EnvironmentRoutingReadErrors = [
+  EnvironmentScopeRequiredError,
+  EnvironmentInternalError,
+] as const;
+
+class EnvironmentRoutingHttpApi extends HttpApiGroup.make("routing")
+  .add(
+    HttpApiEndpoint.get("getAliases", "/api/routing/aliases", {
+      headers: OptionalBearerHeaders,
+      success: RoutingAliasesResponse,
+      error: EnvironmentRoutingReadErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getThreadRouting", "/api/routing/threads/:threadId", {
+      headers: OptionalBearerHeaders,
+      params: RoutingThreadParams,
+      success: ThreadRoutingResponse,
+      error: [
+        EnvironmentScopeRequiredError,
+        EnvironmentResourceNotFoundError,
+        EnvironmentInternalError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getOverview", "/api/routing/overview", {
+      headers: OptionalBearerHeaders,
+      query: RoutingOverviewQuery,
+      success: RoutingOverviewResponse,
+      error: [EnvironmentRequestInvalidError, ...EnvironmentRoutingReadErrors],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getConfig", "/api/routing/config", {
+      headers: OptionalBearerHeaders,
+      success: RoutingConfigResponse,
+      error: EnvironmentRoutingReadErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("reloadConfig", "/api/routing/reload", {
+      headers: OptionalBearerHeaders,
+      success: RoutingReloadResponse,
+      error: [EnvironmentOperationForbiddenError, ...EnvironmentRoutingReadErrors],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 class EnvironmentPullRequestsHttpApi extends HttpApiGroup.make("pullRequests").add(
   HttpApiEndpoint.post("diff", "/api/pull-requests/diff", {
     headers: OptionalBearerHeaders,
@@ -1252,6 +1309,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
+  .add(EnvironmentRoutingHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi)

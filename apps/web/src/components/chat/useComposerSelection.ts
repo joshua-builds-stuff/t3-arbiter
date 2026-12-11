@@ -91,6 +91,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     (store) => store.setStickyModelSelection,
   );
   const setComposerDraftModelSelection = useComposerDraftStore((store) => store.setModelSelection);
+  const setPendingArbiterAlias = useComposerDraftStore((store) => store.setPendingArbiterAlias);
+  const clearPendingArbiterAlias = useComposerDraftStore((store) => store.clearPendingArbiterAlias);
   const setComposerDraftRuntimeMode = useComposerDraftStore((store) => store.setRuntimeMode);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const applyThreadModelPick = useApplyThreadModelPick();
@@ -138,6 +140,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   ) => {
     if (!activeThread) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
+    // A concrete pick replaces a pending Arbiter route for the next send.
+    clearPendingArbiterAlias(composerDraftTarget);
     const entry = providerStatuses.find((snapshot) => snapshot.instanceId === instanceId);
     const resolvedDriverKind = entry?.driver ?? null;
     if (
@@ -240,6 +244,18 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     if (options?.focusComposer !== false) scheduleComposerFocus();
   };
   const onProviderModelSelectStable = useStableCallback(onProviderModelSelect);
+  /**
+   * Routes the next send through an Arbiter alias. Only the composer's draft changes: no concrete
+   * model is resolved, sticky preferences stay, and nothing is sent to the thread until the
+   * message itself, which the server resolves to a concrete provider and model.
+   */
+  const onArbiterAliasSelect = (alias: string, options?: { focusComposer?: boolean }) => {
+    if (!activeThread) return;
+    cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
+    setPendingArbiterAlias(composerDraftTarget, alias);
+    if (options?.focusComposer !== false) scheduleComposerFocus();
+  };
+  const onArbiterAliasSelectStable = useStableCallback(onArbiterAliasSelect);
   const onEnvModeChange = (mode: DraftThreadEnvMode) => {
     if (multipleModelSelections !== null) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
@@ -286,6 +302,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   return {
     getModelDisabledReason,
     handleRuntimeModeChangeStable,
+    onArbiterAliasSelectStable,
     onEnvModeChangeStable,
     onProviderModelSelectStable,
     onStartFromOriginChange,

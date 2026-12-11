@@ -10,6 +10,7 @@ import type {
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   type ChatAttachment,
   CommandId,
   isDelegatedAppThread,
@@ -62,6 +63,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import { RoutingService, selectionFromDecision } from "../routing/service.ts";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -633,6 +635,7 @@ const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
 const make = Effect.gen(function* () {
+  const routing = yield* Effect.serviceOption(RoutingService);
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -782,8 +785,16 @@ const make = Effect.gen(function* () {
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
     );
 
-  const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
+  const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand, routed: boolean) => {
     switch (command.type) {
+      case "thread.create":
+        return routed
+          ? assertProviderInstanceEnabled({
+              projectId: command.projectId,
+              commandId: command.commandId,
+              instanceId: command.modelSelection.instanceId,
+            })
+          : Effect.void;
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void
@@ -837,10 +848,72 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const resolveDispatchTarget = Effect.fn("orchestrationV2.threadManagement.resolveDispatchTarget")(
+    function* (command: OrchestrationV2ServerCommand) {
+      const reject = (cause: unknown) =>
+        new Orchestrator.OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause,
+        });
+
+      switch (command.type) {
+        case "thread.model-selection.set":
+        case "queued-run.edit":
+        case "delegated_task.request":
+        case "delegated_task.remote.request":
+        case "provider.switch":
+          if (command.modelSelection?.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
+            return yield* reject(
+              "Arbiter routing is only available when creating a thread or dispatching a message. Select a concrete provider and model.",
+            );
+          }
+          return command;
+        case "thread.create":
+        case "message.dispatch": {
+          if (command.modelSelection?.instanceId !== ARBITER_VIRTUAL_INSTANCE_ID) return command;
+          if (Option.isNone(routing)) return yield* reject("Arbiter routing is unavailable.");
+
+          const stored = yield* routing.value
+            .getStoredDecision(command.commandId)
+            .pipe(Effect.mapError(reject));
+          if (stored !== null)
+            return { ...command, modelSelection: selectionFromDecision(stored).modelSelection };
+
+          const thread =
+            command.type === "thread.create"
+              ? command
+              : (yield* orchestrator.getThreadRecords(command.threadId, [])).thread;
+          const target = yield* routing.value
+            .resolveForCommand(command.commandId, {
+              alias: command.modelSelection.model,
+              projectId: thread.projectId,
+              projectWorkspaceRoot: thread.worktreePath ?? undefined,
+              title: thread.title,
+              prompt:
+                command.type === "thread.create" ? command.initialMessage?.text : command.text,
+              attachments:
+                command.type === "thread.create"
+                  ? command.initialMessage?.attachments
+                  : command.attachments,
+            })
+            .pipe(Effect.mapError(reject));
+          return { ...command, modelSelection: target.modelSelection };
+        }
+        default:
+          return command;
+      }
+    },
+  );
+
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    ensureCommandTranscripts(command).pipe(
-      Effect.andThen(assertDispatchTargetEnabled(command)),
-      Effect.andThen(orchestrator.dispatch(command)),
+    resolveDispatchTarget(command).pipe(
+      Effect.flatMap((resolved) =>
+        ensureCommandTranscripts(resolved).pipe(
+          Effect.andThen(assertDispatchTargetEnabled(resolved, resolved !== command)),
+          Effect.andThen(orchestrator.dispatch(resolved)),
+        ),
+      ),
     );
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (

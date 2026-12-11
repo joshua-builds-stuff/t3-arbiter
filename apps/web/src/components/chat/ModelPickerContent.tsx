@@ -370,6 +370,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   onFocusEffort?: () => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
+  /** Sits between the search field and the model list, such as the composer's Arbiter aliases. */
+  listHeader?: ReactNode;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -1138,6 +1140,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onMouseDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             />
+            {props.listHeader}
 
             <ModelPickerList
               listRef={modelListRef}

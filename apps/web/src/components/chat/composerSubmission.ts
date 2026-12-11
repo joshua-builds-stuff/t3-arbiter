@@ -47,16 +47,20 @@ export function getComposerSubmissionValidationMessage(
 
 // Answering a question responds to the open request instead of starting a provider turn, so
 // provider and turn-send state must not block it. Its own attachments and connection still do.
+// A pending Arbiter alias stands in for a missing concrete provider: the server picks one.
 export function isComposerSubmissionBlocked(input: {
   submissionTarget: ComposerSubmissionInput["submissionTarget"];
   noProviderAvailable: boolean;
+  pendingArbiterAlias?: string | null;
   sendDisabledReason: string | null;
   attachmentBlockReason: string | null;
   environmentUnavailable: boolean;
 }): boolean {
-  return input.submissionTarget === "pending-user-input"
-    ? input.attachmentBlockReason !== null || input.environmentUnavailable
-    : input.noProviderAvailable || input.sendDisabledReason !== null;
+  if (input.submissionTarget === "pending-user-input") {
+    return input.attachmentBlockReason !== null || input.environmentUnavailable;
+  }
+  const providerMissing = input.noProviderAvailable && (input.pendingArbiterAlias ?? null) === null;
+  return providerMissing || input.sendDisabledReason !== null;
 }
 
 export function submitComposerDraft(

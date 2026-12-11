@@ -3,6 +3,7 @@ import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
+  ARBITER_VIRTUAL_INSTANCE_ID,
   CommandId,
   type ChatAttachment,
   type MessageId,
@@ -43,6 +44,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Result from "effect/Result";
+import { RoutingService, selectionFromDecision } from "../routing/service.ts";
 import {
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
@@ -316,6 +319,7 @@ function failureDetail(error: unknown): string {
 }
 
 const make = Effect.gen(function* () {
+  const routing = yield* Effect.serviceOption(RoutingService);
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -1509,10 +1513,56 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
+      let effectiveModelSelection = input.modelSelection;
+      if (effectiveModelSelection.instanceId === ARBITER_VIRTUAL_INSTANCE_ID) {
+        const failRouting = mapError(input, "create-thread", input.threadId);
+        if (Option.isNone(routing)) return yield* failRouting("Arbiter routing is unavailable.");
+        const stored = yield* routing.value
+          .getStoredDecision(input.commandId)
+          .pipe(Effect.mapError(failRouting));
+        if (stored !== null) {
+          effectiveModelSelection = selectionFromDecision(stored).modelSelection;
+        } else if (Option.isNone(launchReceipt)) {
+          const resolved = yield* routing.value
+            .resolveForCommand(input.commandId, {
+              alias: effectiveModelSelection.model,
+              prompt: input.initialMessage?.text,
+              title: input.title,
+              projectId: input.projectId,
+              projectWorkspaceRoot: project.workspaceRoot,
+              attachments: input.initialMessage?.attachments,
+            })
+            .pipe(Effect.mapError(failRouting));
+          effectiveModelSelection = resolved.modelSelection;
+        } else {
+          const receipt = launchReceipt.value;
+          if (receipt.status === "rejected") {
+            return yield* failRouting(receipt.error ?? "The original launch was rejected.");
+          }
+          const originalSelection = yield* eventSink
+            .readByCommandId({ commandId: receipt.commandId })
+            .pipe(
+              Stream.filterMap(({ event }) =>
+                event.type === "thread.created"
+                  ? Result.succeed(event.payload.modelSelection)
+                  : Result.failVoid,
+              ),
+              Stream.runHead,
+              Effect.mapError(failRouting),
+            );
+          const selection = Option.isSome(originalSelection)
+            ? originalSelection.value
+            : (yield* threads.getThreadShell(receipt.threadId).pipe(Effect.mapError(failRouting)))
+                ?.modelSelection;
+          if (selection === undefined)
+            return yield* failRouting("The original launch selection could not be recovered.");
+          effectiveModelSelection = selection;
+        }
+      }
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
-        instanceId: input.modelSelection.instanceId,
+        instanceId: effectiveModelSelection.instanceId,
       });
       return yield* Effect.gen(function* () {
         // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
@@ -1609,7 +1659,7 @@ const make = Effect.gen(function* () {
                 projectId: input.projectId,
                 title: input.title,
                 ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
-                modelSelection: input.modelSelection,
+                modelSelection: effectiveModelSelection,
                 runtimeMode: input.runtimeMode,
                 interactionMode: input.interactionMode,
                 branch: initialBranch,
@@ -1666,7 +1716,7 @@ const make = Effect.gen(function* () {
                 type: "message.dispatch",
                 commandId: messageCommandId,
                 threadId,
-                modelSelection: input.modelSelection,
+                modelSelection: effectiveModelSelection,
                 dispatchMode: { type: "defer_start", workspaceStrategy },
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
