@@ -176,23 +176,37 @@ const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
 
 // Spawns the local backend as soon as the protocol, IPC, and legacy storage that every window needs exist.
 /**
- * The server reads T3CODE_FEATURE_FLAGS once at start, from the value cached at the last
- * discovery. When the login shell now sets different flags, restart it so they apply.
+ * The server reads T3CODE_FEATURE_FLAGS and T3_ARBITER_CONFIG once at start, from the values
+ * cached at the last discovery. When the login shell now sets different values, restart it so
+ * they apply.
  */
 const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange")(function* (
   backend: DesktopBackendManager.DesktopBackendInstance,
 ) {
   const state = yield* DesktopState.DesktopState;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
-  let startedWith = (yield* HostProcess.Environment).T3CODE_FEATURE_FLAGS;
+  const initialEnv = yield* HostProcess.Environment;
+  let startedFlags = initialEnv.T3CODE_FEATURE_FLAGS;
+  let startedArbiterConfig = initialEnv.T3_ARBITER_CONFIG;
   yield* shellEnvironment.updates.pipe(
     Stream.filter((snapshot) => snapshot.discovered),
     Stream.runForEach(
       Effect.fnUntraced(function* (snapshot) {
         const flags = snapshot.environment.T3CODE_FEATURE_FLAGS ?? undefined;
-        if (flags === startedWith || (yield* Ref.get(state.quitting))) return;
-        startedWith = flags;
-        yield* logBootstrapInfo("restarting backend for changed T3CODE_FEATURE_FLAGS");
+        const arbiterConfig = snapshot.environment.T3_ARBITER_CONFIG ?? undefined;
+        if (
+          (flags === startedFlags && arbiterConfig === startedArbiterConfig) ||
+          (yield* Ref.get(state.quitting))
+        ) {
+          return;
+        }
+        const changed = [
+          ...(flags !== startedFlags ? ["T3CODE_FEATURE_FLAGS"] : []),
+          ...(arbiterConfig !== startedArbiterConfig ? ["T3_ARBITER_CONFIG"] : []),
+        ];
+        startedFlags = flags;
+        startedArbiterConfig = arbiterConfig;
+        yield* logBootstrapInfo(`restarting backend for changed ${changed.join(", ")}`);
         yield* backend.stop();
         yield* backend.start;
       }),

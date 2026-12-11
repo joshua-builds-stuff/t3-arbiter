@@ -955,4 +955,23 @@ describe("DesktopShellEnvironment", () => {
       assert.deepEqual(env, { PATH: "C:\\Shell\\Bin;C:\\Windows\\System32" });
     }),
   );
+
+  it.effect("propagates T3_ARBITER_CONFIG from macOS login shell discovery", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", SHELL: "/bin/zsh" };
+
+      yield* runShellEnvironment({
+        env,
+        platform: "darwin",
+        userShell: "/bin/zsh",
+        handler: () =>
+          envOutput({
+            PATH: "/opt/homebrew/bin:/usr/bin:/bin",
+            T3_ARBITER_CONFIG: "/Users/alice/.config/t3-arbiter/routing.yaml",
+          }),
+      });
+
+      assert.equal(env.T3_ARBITER_CONFIG, "/Users/alice/.config/t3-arbiter/routing.yaml");
+    }),
+  );
 });

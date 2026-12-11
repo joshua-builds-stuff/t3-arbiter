@@ -380,4 +380,23 @@ describe("DesktopApplicationMenu", () => {
       assert.include(`${dialog.title ?? ""} ${dialog.message} ${dialog.detail ?? ""}`, "0.1.7");
     }),
   );
+
+  it.effect("dispatches open-routing from the Routing... menu item on macOS and Linux", () =>
+    Effect.gen(function* () {
+      for (const platform of ["darwin", "linux"] as const) {
+        const selectedAction = yield* Deferred.make<string>();
+        const applicationMenuTemplate =
+          yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+        yield* configureMenu(selectedAction, applicationMenuTemplate, { platform });
+        const template = yield* Deferred.await(applicationMenuTemplate);
+        const container =
+          platform === "darwin" ? template[0] : template.find((entry) => entry.label === "File");
+        const submenu = Array.isArray(container?.submenu) ? container.submenu : [];
+        const routingItem = submenu.find((entry) => entry.label === "Routing...");
+        assert.isDefined(routingItem);
+        routingItem.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
+        assert.equal(yield* Deferred.await(selectedAction), "open-routing");
+      }
+    }),
+  );
 });

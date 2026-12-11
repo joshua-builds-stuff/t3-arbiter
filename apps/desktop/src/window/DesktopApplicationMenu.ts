@@ -202,6 +202,9 @@ export const make = Effect.gen(function* () {
     const settingsClick = () => {
       runMenuEffect("open-settings", dispatchMenuAction("open-settings"));
     };
+    const routingClick = () => {
+      runMenuEffect("open-routing", dispatchMenuAction("open-routing"));
+    };
     const pasteAsTextClick = (
       _item: Electron.MenuItem,
       _window: Electron.BaseWindow | undefined,
@@ -240,6 +243,10 @@ export const make = Effect.gen(function* () {
             accelerator: "CmdOrCtrl+,",
             click: settingsClick,
           },
+          {
+            label: m(msg("Routing...")),
+            click: routingClick,
+          },
           { type: "separator" },
           { role: "services", label: m(msg({ context: "macOS app menu item" })`Services`) },
           { type: "separator" },
@@ -266,6 +273,10 @@ export const make = Effect.gen(function* () {
                   label: m(msg("Settings...")),
                   accelerator: "CmdOrCtrl+,",
                   click: settingsClick,
+                },
+                {
+                  label: m(msg("Routing...")),
+                  click: routingClick,
                 },
                 { type: "separator" as const },
               ]),

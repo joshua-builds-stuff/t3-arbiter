@@ -127,6 +127,7 @@ const LOGIN_SHELL_ENV_NAMES = [
   "DO_NOT_TRACK",
   "T3CODE_FEATURE_FLAGS",
   "T3CODE_RELEASE_BASE_URL",
+  "T3_ARBITER_CONFIG",
   "__MISE_DIFF",
   "JAVA_HOME",
   "PNPM_HOME",
@@ -140,6 +141,7 @@ const WINDOWS_PROFILE_ENV_NAMES = [
   "FNM_MULTISHELL_PATH",
   "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
+  "T3_ARBITER_CONFIG",
 ] as const;
 const LOCALE_ENV_NAMES = ["LANG", "LC_ALL", "LC_CTYPE"] as const;
 const ANDROID_SDK_ENV_NAMES = ["ANDROID_HOME", "ANDROID_SDK_ROOT"] as const;
@@ -624,6 +626,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       "DO_NOT_TRACK",
       "T3CODE_FEATURE_FLAGS",
       "T3CODE_RELEASE_BASE_URL",
+      "T3_ARBITER_CONFIG",
     ] as const) {
       if (!config.env[name] && shellEnvironment[name]) {
         config.env[name] = shellEnvironment[name];
@@ -732,8 +735,9 @@ const CACHED_ENV_NAMES = [
   "NODE_EXTRA_CA_CERTS",
   "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
-  // The server reads its flags once at start, before discovery can finish.
+  // The server reads its flags and Arbiter config path once at start, before discovery can finish.
   "T3CODE_FEATURE_FLAGS",
+  "T3_ARBITER_CONFIG",
 ] as const;
 
 // A fallback's PATH replaces an untrusted cached PATH together with the mise metadata describing it.

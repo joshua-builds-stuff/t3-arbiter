@@ -311,6 +311,9 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
       if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
         void router.navigate({ to: "/settings" });
     }),
+    registerMenuAction("open-routing", () => {
+      if (router.state.location.pathname !== "/routing") void router.navigate({ to: "/routing" });
+    }),
   ];
   return () => {
     for (const dispose of disposers) dispose();

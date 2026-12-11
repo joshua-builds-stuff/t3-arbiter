@@ -78,6 +78,7 @@ import {
   MessageSquareIcon,
   PaletteIcon,
   RotateCcwIcon,
+  RouteIcon,
   SettingsIcon,
   MonitorIcon,
   PinIcon,
@@ -1944,6 +1945,17 @@ function OpenCommandPaletteDialog(props: {
     shortcutCommand: "usage.open",
     run: async () => {
       await navigate({ to: "/usage" });
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:routing",
+    searchTerms: ["routing", "arbiter", "router", "models", "balance", "quota", "fallback"],
+    title: gt`Open routing`,
+    icon: <RouteIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/routing" });
     },
   });
 
